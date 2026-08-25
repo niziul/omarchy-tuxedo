@@ -8,8 +8,9 @@
 // same TaskCard component.
 //
 // Left click opens the task list · right click settings · middle click a
-// free-floating quickshell window. Keyboard works everywhere: ↑↓/jk select,
-// enter completes, r refreshes, s toggles/saves settings, esc closes.
+// free-floating quickshell window. Keyboard works everywhere: ↑↓/jk select
+// across open tasks AND the completed list, enter completes or restores,
+// r refreshes, s toggles/saves settings, esc closes.
 
 import QtQuick
 import QtQuick.Layouts
@@ -33,7 +34,6 @@ Panel {
   property int overdueCount: 0
   property int todayCount: 0
   property bool settingsMode: false
-  property bool showHelp: false
   property bool winOpen: false
   property int panelCursor: 0
   property int winCursor: 0
@@ -49,6 +49,7 @@ Panel {
   // --- derived & theming --------------------------------------------------
   readonly property int dueCount: root.todayCount + root.overdueCount
   readonly property string stateFile: Quickshell.env("HOME") + "/.cache/tuxedo-plugin/notified.json"
+  readonly property string settingsFile: Quickshell.env("HOME") + "/.cache/tuxedo-plugin/settings.json"
   readonly property string notifyBin: (Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy") + "/bin/omarchy-notification-send"
 
   // Follow the bar's foreground instead of theme tokens so cards read well
@@ -64,6 +65,12 @@ Panel {
     list.sort(function(a, b) { return a.due < b.due ? -1 : (a.due > b.due ? 1 : 0) })
     return list
   }
+
+  // Flat keyboard range: open tasks first, then the done rows — but only
+  // while the done section is actually visible (setting + non-empty), since
+  // hidden rows must never be reachable by j/k or enter.
+  property int doneNavCount: 0
+  readonly property int navTotal: root.sortedTasks.length + root.doneNavCount
 
   // --- scanning & notifications -------------------------------------------
   function refresh() {
@@ -91,6 +98,7 @@ Panel {
     root.doneTasks = parsed.doneTasks
     root.overdueCount = parsed.overdueCount
     root.todayCount = parsed.todayCount
+    updateDoneNavCount()
 
     if (setting("notifyOnDue", true) === true) {
       for (var i = 0; i < parsed.notify.length; i++) {
@@ -165,6 +173,27 @@ Panel {
       sendNotification("Tuxedo", "Task changed before completing — list refreshed")
   }
 
+  function restoreTask(key) {
+    // Mirror of completeTask: the script re-reads done.txt and resolves the
+    // content hash to the line's CURRENT position, then moves it back to
+    // todo.txt. Rescan after either way.
+    var h = String(key || "")
+    if (!h) return
+    restoreProc.command = [
+      "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
+      "restore", "--hash", h
+    ]
+    if (!restoreProc.running) restoreProc.running = true
+  }
+
+  function onRestoreResult(raw) {
+    delayedRefresh.restart()
+    var res = null
+    try { res = JSON.parse(String(raw || "{}")) } catch (e) { res = null }
+    if (!res || res.ok !== true)
+      sendNotification("Tuxedo", "Task changed before restoring — list refreshed")
+  }
+
   function launchTuxedo(asFloat) {
     // asFloat=true uses the tuxedo-float class (pop-up rule); false opens a
     // regular tiled window.
@@ -173,14 +202,16 @@ Panel {
   }
 
   // --- keyboard cursor ------------------------------------------------------
-  onSortedTasksChanged: {
-    if (root.panelCursor >= root.sortedTasks.length) root.panelCursor = Math.max(0, root.sortedTasks.length - 1)
-    if (root.winCursor >= root.sortedTasks.length) root.winCursor = Math.max(0, root.sortedTasks.length - 1)
+  // One flat cursor per surface walks open tasks and then the done rows;
+  // indexes >= sortedTasks.length address the completed list.
+  onNavTotalChanged: {
+    if (root.panelCursor >= root.navTotal) root.panelCursor = Math.max(0, root.navTotal - 1)
+    if (root.winCursor >= root.navTotal) root.winCursor = Math.max(0, root.navTotal - 1)
   }
 
   function moveCursor(which, delta) {
     root.keyboardMode = true
-    var n = root.sortedTasks.length
+    var n = root.navTotal
     if (n === 0) return
     var next = clamp((which === "win" ? root.winCursor : root.panelCursor) + delta, 0, n - 1)
     if (which === "win") root.winCursor = next
@@ -190,15 +221,28 @@ Panel {
   function activateCursor(which) {
     root.keyboardMode = true
     var i = which === "win" ? root.winCursor : root.panelCursor
-    if (i >= 0 && i < root.sortedTasks.length) root.completeTask(root.sortedTasks[i].key)
+    if (i < 0 || i >= root.navTotal) return
+    if (i < root.sortedTasks.length) {
+      root.completeTask(root.sortedTasks[i].key)
+      return
+    }
+    var done = root.doneTasks[i - root.sortedTasks.length]
+    if (done) root.restoreTask(done.key)
   }
 
   function ensureVisible(which) {
-    var rep = which === "win" ? winRepeater : panelRepeater
-    var sc = which === "win" ? winScroller : scroller
-    var base = which === "win" ? 0 : taskSection.y
     var cur = which === "win" ? root.winCursor : root.panelCursor
-    var it = rep.itemAt(cur)
+    var inOpen = cur < root.sortedTasks.length
+    var rep, base
+    if (which === "win") {
+      if (inOpen) { rep = winRepeater; base = 0 }
+      else { rep = winDoneRepeater; base = winDoneSection.y }
+    } else {
+      if (inOpen) { rep = panelRepeater; base = taskSection.y }
+      else { rep = panelDoneRepeater; base = doneSection.y }
+    }
+    var sc = which === "win" ? winScroller : scroller
+    var it = rep.itemAt(inOpen ? cur : cur - root.sortedTasks.length)
     if (!it || !sc) return
     var y = base + it.y
     if (y < sc.contentY) sc.contentY = y
@@ -217,6 +261,11 @@ Panel {
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
 
+  function updateDoneNavCount() {
+    var showDone = root.setting("showDoneTasks", false) === true && root.doneTasks.length > 0
+    root.doneNavCount = showDone ? root.doneTasks.length : 0
+  }
+
   function normalizedSettings(source) {
     var next = cloneObject(source, {}) || {}
     var interval = Number(next.refreshIntervalSec === undefined || next.refreshIntervalSec === null ? 60 : next.refreshIntervalSec)
@@ -230,6 +279,7 @@ Panel {
     var doneLimit = Number(next.doneTaskLimit === undefined || next.doneTaskLimit === null ? 10 : next.doneTaskLimit)
     next.doneTaskLimit = Math.round(clamp(isFinite(doneLimit) ? doneLimit : 10, 1, 50))
     next.filterProjects = String(next.filterProjects || "")
+    next.showHelp = next.showHelp === true
     return next
   }
 
@@ -302,18 +352,25 @@ Panel {
   }
 
   function toggleHelp() {
-    showHelp = !showHelp
+    var next = normalizedSettings(draftSettings)
+    next.showHelp = !setting("showHelp", false)
+    draftSettings = next
+    root.settings = next
+    if (canPersistSettings()) bar.shell.updateEntryInline(root.moduleName, next)
   }
 
   function saveSettings() {
     var next = normalizedSettings(draftSettings)
     draftSettings = next
     root.settings = next
+    updateDoneNavCount()
+    saveSettingsProc.command = ["python3", "-c", "import json,os;d='" + JSON.stringify(next).replace(/'/g, "\\'") + "';os.makedirs(os.path.expanduser('~/.cache/tuxedo-plugin'),exist_ok=True);open(os.path.expanduser('~/.cache/tuxedo-plugin/settings.json'),'w').write(d)"]
+    if (!saveSettingsProc.running) saveSettingsProc.running = true
     if (canPersistSettings()) {
       bar.shell.updateEntryInline(root.moduleName, next)
-      settingsStatusText = "Saved to shell.json"
+      settingsStatusText = "Saved"
     } else {
-      settingsStatusText = "Saved for this session"
+      settingsStatusText = "Saved"
     }
   }
 
@@ -349,6 +406,28 @@ Panel {
   }
 
   Process {
+    id: loadSettingsProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text)
+          if (data && Object.keys(data).length > 0) root.settings = data
+        } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: saveSettingsProc
+  }
+
+  Component.onCompleted: {
+    loadSettingsProc.command = ["cat", root.settingsFile]
+    if (!loadSettingsProc.running) loadSettingsProc.running = true
+  }
+
+  Process {
     id: scanProc
     stdout: StdioCollector {
       waitForEnd: true
@@ -366,6 +445,14 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.onDoneResult(text)
+    }
+  }
+
+  Process {
+    id: restoreProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.onRestoreResult(text)
     }
   }
 
@@ -420,9 +507,9 @@ Panel {
         else if (t === "s" || t === "S") { root.settingsMode ? root.saveSettings() : root.openSettings() }
         else if (t === "?") root.toggleHelp()
       }
-    }
+      }
 
-    ColumnLayout {
+      ColumnLayout {
       id: contentColumn
       anchors.left: parent.left
       anchors.right: parent.right
@@ -448,7 +535,7 @@ Panel {
             meta: root.settingsMode ? "" : (root.dueCount > 0 ? root.dueCount + " due · " + root.overdueCount + " overdue" : "nothing due")
             foreground: root.fg
             fontFamily: root.fontFamily
-            iconComponent: root.settingsMode ? null : heroIconComponent
+            iconComponent: heroIconComponent
           }
         }
 
@@ -585,6 +672,7 @@ Panel {
 
           // ---------- recently done ----------
           ColumnLayout {
+            id: doneSection
             visible: !root.settingsMode && root.setting("showDoneTasks", false) === true && root.doneTasks.length > 0
             Layout.fillWidth: true
             spacing: Style.space(6)
@@ -599,12 +687,16 @@ Panel {
             }
 
             Repeater {
+              id: panelDoneRepeater
               model: root.doneTasks
 
               delegate: DoneRow {
+                required property int index
+                selected: root.keyboardMode && (root.sortedTasks.length + index) === root.panelCursor
                 fg: root.fg
                 dim: root.dim
                 fontFamily: root.fontFamily
+                onRestoreRequested: root.restoreTask(modelData.key)
                 Layout.leftMargin: Style.space(4)
                 Layout.rightMargin: Style.space(4)
               }
@@ -624,6 +716,7 @@ Panel {
             Keys.onPressed: function(event) {
               if (event.text === "j") { root.moveSettingsFocus(1); event.accepted = true }
               else if (event.text === "k") { root.moveSettingsFocus(-1); event.accepted = true }
+              else if (event.text === "s" || event.text === "S") { root.saveSettings(); event.accepted = true }
               else if (event.key === Qt.Key_Escape) { root.close(); event.accepted = true }
             }
 
@@ -745,28 +838,22 @@ Panel {
                   wrapMode: Text.WordWrap
                 }
 
-                Rectangle {
+                TextField {
                   Layout.fillWidth: true
-                  implicitHeight: projectInput.implicitHeight + Style.space(12)
-                  radius: Style.cornerRadius
-                  color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
-                  border.width: 1
-                  border.color: projectInput.activeFocus ? Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.15)
-
-                  TextInput {
-                    id: projectInput
-                    anchors.fill: parent
-                    anchors.margins: Style.space(6)
-                    color: root.fg
-                    clip: true
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    verticalAlignment: TextInput.AlignVCenter
-                    text: String(root.draftValue("filterProjects", ""))
-                    onTextEdited: function(newText) { root.setDraftValue("filterProjects", newText) }
-                    Keys.onEscapePressed: projectInput.focus = false
-                    Keys.forwardTo: keyCatcher
+                  id: projectInput
+                  foreground: root.fg
+                  accent: Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  text: String(root.draftValue("filterProjects", ""))
+                  onActiveFocusChanged: {
+                    if (activeFocus) {
+                      text = String(root.draftValue("filterProjects", ""))
+                      cursorPosition = length
+                    }
                   }
+                  onTextEdited: function(newText) { root.setDraftValue("filterProjects", newText) }
+                  Keys.onEscapePressed: projectInput.focus = false
                 }
 
                 Text {
@@ -785,14 +872,15 @@ Panel {
       }
 
       Text {
-        visible: root.showHelp
+        visible: setting("showHelp", false)
         Layout.fillWidth: true
         text: root.settingsMode
           ? "j/k select · enter toggle · ←→ adjust · s save · esc close"
-          : "↑↓ / jk select · enter done · r refresh · s settings · esc close"
+          : "↑↓ / jk select · enter done/restore · r refresh · s settings · esc close"
         color: root.dim
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Style.font.bodySmall
+        wrapMode: Text.WordWrap
         horizontalAlignment: Text.AlignHCenter
       }
     }
@@ -849,55 +937,6 @@ Panel {
         color: root.fg
         font.family: root.fontFamily
         font.pixelSize: Style.font.display
-      }
-    }
-  }
-
-  // Completed-task row for the "Show completed tasks" section (opt-in via
-  // settings). Pure presentational — no actions, dimmed, with a done-date chip.
-  component DoneRow: Rectangle {
-    id: doneRow
-    required property var modelData
-    property color fg: Color.foreground
-    property color dim: Qt.alpha(Color.foreground, 0.62)
-    property string fontFamily: Style.font.family
-
-    Layout.fillWidth: true
-    radius: Style.cornerRadius
-    color: Qt.rgba(fg.r, fg.g, fg.b, 0.035)
-    implicitHeight: row.implicitHeight + Style.space(10)
-
-    RowLayout {
-      id: row
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(8)
-      anchors.rightMargin: Style.space(8)
-      spacing: Style.space(8)
-
-      Text {
-        text: "\u2713"
-        color: doneRow.dim
-        font.family: doneRow.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        font.bold: true
-      }
-
-      MarqueeText {
-        Layout.fillWidth: true
-        text: doneRow.modelData.text
-        textColor: doneRow.dim
-        fontFamily: doneRow.fontFamily
-        fontSize: Style.font.bodySmall
-      }
-
-      Chip {
-        visible: String(doneRow.modelData.completed) !== ""
-        label: "done " + doneRow.modelData.completed
-        fg: doneRow.fg
-        dim: doneRow.dim
-        fontFamily: doneRow.fontFamily
       }
     }
   }
@@ -1096,6 +1135,7 @@ Panel {
               }
 
               ColumnLayout {
+                id: winDoneSection
                 visible: root.setting("showDoneTasks", false) === true && root.doneTasks.length > 0
                 Layout.fillWidth: true
                 spacing: Style.space(6)
@@ -1110,12 +1150,16 @@ Panel {
                 }
 
                 Repeater {
+                  id: winDoneRepeater
                   model: root.doneTasks
 
                   delegate: DoneRow {
+                    required property int index
+                    selected: root.keyboardMode && (root.sortedTasks.length + index) === root.winCursor
                     fg: root.fg
                     dim: root.dim
                     fontFamily: root.fontFamily
+                    onRestoreRequested: root.restoreTask(modelData.key)
                     Layout.leftMargin: Style.space(4)
                     Layout.rightMargin: Style.space(4)
                   }
@@ -1125,12 +1169,13 @@ Panel {
           }
 
           Text {
-            visible: root.showHelp
+            visible: setting("showHelp", false)
             Layout.fillWidth: true
-            text: "↑↓ / jk select · enter done · r refresh · o tuxedo · ? help · esc close"
+            text: "↑↓ / jk select · enter done/restore · r refresh · o tuxedo · ? help · esc close"
             color: root.dim
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
           }
         }

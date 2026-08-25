@@ -24,6 +24,7 @@ BorderSurface {
   property string fontFamily: Style.font.family
   property color overdueColor: "#f87171"
   property color todayColor: "#4ade80"
+  property bool hovered: false
 
   Layout.fillWidth: true
   color: selected ? Qt.rgba(fg.r, fg.g, fg.b, 0.085) : Qt.rgba(fg.r, fg.g, fg.b, 0.055)
@@ -32,6 +33,10 @@ BorderSurface {
   radius: Style.cornerRadius
   padding: Style.space(10)
   implicitHeight: contentCol.implicitHeight + contentTopInset + contentBottomInset
+
+  HoverHandler {
+    onHoveredChanged: card.hovered = hovered
+  }
 
   ColumnLayout {
     id: contentCol
@@ -134,6 +139,7 @@ BorderSurface {
 
       Button {
         id: doneButton
+        visible: card.hovered || card.selected
         anchors.right: parent.right
         anchors.top: parent.top
         text: "\u2713"

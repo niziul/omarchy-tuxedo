@@ -6,6 +6,7 @@ Usage:
                    [--done-limit N]
   todo_due.py mark-digest --state-file PATH --date YYYY-MM-DD
   todo_due.py complete --hash HASH16
+  todo_due.py restore --hash HASH16
 
 Reads $TODO_DIR/todo.txt (fallback ~/Documents/todo), finds open tasks whose
 due: tag is today or overdue. Also lists recent completed tasks from the
@@ -16,7 +17,9 @@ to stdout.
 
 `complete` closes the scan-to-click race: it re-reads todo.txt, resolves the
 content hash emitted by `scan` to the task's CURRENT line number, then runs
-`tuxedo do N && tuxedo archive` itself.
+`tuxedo do N && tuxedo archive` itself. `restore` is its mirror: it resolves
+a done-task hash against a fresh read of done.txt and moves the line back to
+todo.txt (dropping the "x <completed-date>" prefix).
 """
 
 import argparse
@@ -115,6 +118,9 @@ def scan_done(done_path: Path, filters: set, limit: int) -> list:
                 continue
             pri_m = PRI_RE.match(rest)
             tasks.append({
+                # content hash of the whole archived line; completion date is
+                # frozen once archived, so the key is stable across scans
+                "key": hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16],
                 "completed": completed,
                 "text": clean_text(rest),
                 "projects": projects,
@@ -235,6 +241,54 @@ def cmd_complete(args: argparse.Namespace) -> None:
     print(json.dumps({"ok": ok, "line": target, "archived": archived}))
 
 
+def cmd_restore(args: argparse.Namespace) -> None:
+    """Move an archived task back to todo.txt ("un-done"). Like `complete`,
+    the hash is resolved against a fresh read of done.txt so edits between
+    scan and click cannot restore the wrong line. todo.txt is appended FIRST,
+    then done.txt is rewritten without the line — if anything dies in between
+    the worst case is the task existing in both files, never vanishing."""
+    tf = todo_file()
+    df = tf.parent / "done.txt"
+    if not df.is_file():
+        print(json.dumps({"ok": False, "error": "no done.txt found"}))
+        return
+
+    target_idx = None
+    restored_line = ""
+    with df.open(encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            stripped = raw.strip()
+            m = DONE_RE.match(stripped)
+            if not m:
+                continue
+            if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
+                target_idx = n
+                # everything after "x <completed-date>" — priority, created
+                # date and due: tag ride along, exactly the pre-do line
+                restored_line = (m.group(2) or "").strip()
+                break
+
+    if target_idx is None:
+        print(json.dumps({"ok": False, "error": "task not found (done.txt changed since scan?)"}))
+        return
+    if not restored_line:
+        print(json.dumps({"ok": False, "error": "archived line has no text to restore"}))
+        return
+
+    with tf.open("a", encoding="utf-8") as f:
+        f.write(restored_line + "\n")
+
+    lines = []
+    with df.open(encoding="utf-8") as f:
+        lines = f.readlines()
+    remaining = [l for i, l in enumerate(lines, 1) if i != target_idx]
+    tmp = df.with_suffix(".tmp")
+    tmp.write_text("".join(remaining), encoding="utf-8")
+    tmp.replace(df)
+
+    print(json.dumps({"ok": True, "line": target_idx}))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -254,6 +308,9 @@ def main() -> None:
     c = sub.add_parser("complete")
     c.add_argument("--hash", required=True, help="16-hex content hash emitted by scan")
 
+    r = sub.add_parser("restore")
+    r.add_argument("--hash", required=True, help="16-hex content hash emitted for a done task")
+
     args = ap.parse_args()
     if args.cmd == "scan":
         cmd_scan(args)
@@ -264,6 +321,8 @@ def main() -> None:
         print(json.dumps({"ok": True}))
     elif args.cmd == "complete":
         cmd_complete(args)
+    elif args.cmd == "restore":
+        cmd_restore(args)
 
 
 if __name__ == "__main__":
