@@ -15,6 +15,9 @@ BorderSurface {
   property bool selected: false
   signal doneRequested()
 
+  // computed once; allDay tasks show no time even when due at 23:59 sharp
+  readonly property var dueInfo: Model.relativeDue(modelData.due, modelData.allDay)
+
   // Injected by the container so cards follow the bar's foreground.
   property color fg: Color.foreground
   property color dim: Qt.alpha(Color.foreground, 0.62)
@@ -49,11 +52,8 @@ BorderSurface {
 
       Text {
         Layout.fillWidth: true
-        text: "due " + Model.relativeDue(card.modelData.due).label
-        color: {
-          var state = Model.relativeDue(card.modelData.due).state
-          return state === "overdue" ? card.overdueColor : (state === "today" ? card.todayColor : card.dim)
-        }
+        text: "due " + card.dueInfo.label
+        color: card.dueInfo.state === "overdue" ? card.overdueColor : (card.dueInfo.state === "today" ? card.todayColor : card.dim)
         font.family: card.fontFamily
         font.pixelSize: Style.font.bodySmall
         font.bold: true
@@ -137,7 +137,7 @@ BorderSurface {
         anchors.right: parent.right
         anchors.top: parent.top
         text: "\u2713"
-        tooltipText: "Mark done (tuxedo do " + card.modelData.n + " + archive)"
+        tooltipText: "Mark done (completes + archives)"
         foreground: card.fg
         fontFamily: card.fontFamily
         fontSize: Style.font.body
@@ -148,15 +148,16 @@ BorderSurface {
     }
   }
 
-  // separated focus ring — floats just inside the card edge
+  // separated focus ring — floats just inside the card edge, fades in/out
   Rectangle {
-    visible: card.selected
     anchors.fill: parent
     anchors.margins: Style.space(3)
     radius: Math.max(0, card.radius - Style.space(2))
     color: "transparent"
     border.color: Qt.alpha(Color.accent, 0.45)
     border.width: Math.max(1, Style.normalBorderWidth)
+    opacity: card.selected ? 1 : 0
+    visible: opacity > 0
 
     Behavior on opacity { NumberAnimation { duration: 120 } }
   }

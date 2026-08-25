@@ -48,8 +48,8 @@ Panel {
 
   // --- derived & theming --------------------------------------------------
   readonly property int dueCount: root.todayCount + root.overdueCount
-  readonly property var stateFile: Quickshell.env("HOME") + "/.cache/tuxedo-plugin/notified.json"
-  readonly property var notifyBin: Quickshell.env("OMARCHY_PATH") + "/bin/omarchy-notification-send"
+  readonly property string stateFile: Quickshell.env("HOME") + "/.cache/tuxedo-plugin/notified.json"
+  readonly property string notifyBin: (Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy") + "/bin/omarchy-notification-send"
 
   // Follow the bar's foreground instead of theme tokens so cards read well
   // on translucent/translucent-tinted bars too.
@@ -110,40 +110,66 @@ Panel {
 
   function maybeDigest(parsed) {
     if (setting("digestEnabled", false) !== true) return
-    if (root.digestFiredDate === Qt.formatDate(new Date(), "yyyy-MM-dd")) return
+    var today = Qt.formatDate(new Date(), "yyyy-MM-dd")
+    // The scanner's persisted marker survives shell restarts; the in-memory
+    // date covers the window before the next scan confirms it.
+    if (parsed.digestFired === true) { root.digestFiredDate = today; return }
+    if (root.digestFiredDate === today) return
     var now = new Date()
     var digestHour = Math.round(Number(setting("digestTimeHour", 9)))
     if (now.getHours() < digestHour) return
 
-    root.digestFiredDate = Qt.formatDate(now, "yyyy-MM-dd")
+    root.digestFiredDate = today
     markDigestProc.command = [
       "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
       "mark-digest", "--state-file", root.stateFile,
-      "--date", root.digestFiredDate
+      "--date", today
     ]
     if (!markDigestProc.running) markDigestProc.running = true
 
     var header = root.dueCount > 0
       ? root.dueCount + " task(s) due, " + root.overdueCount + " overdue"
       : "Nothing due today"
-    sendNotification("Tuxedo daily digest", header + (parsed.tasks.length ? "\n" + Model.summaryLine(null, root.sortedTasks) : ""))
+    sendNotification("Tuxedo daily digest", header + (parsed.tasks.length ? "\n" + Model.summaryLine(root.sortedTasks) : ""))
   }
 
   // --- actions --------------------------------------------------------------
-  function completeTask(n) {
-    // Mark done, then sweep completed tasks into done.txt (housekeeping flow).
-    root.bar.run('TODO_DIR="${TODO_DIR:-$HOME/Documents/todo}" tuxedo do ' + n +
-                 ' && TODO_DIR="${TODO_DIR:-$HOME/Documents/todo}" tuxedo archive')
+  function shTodoDir() {
+    // Honor $TODO_DIR like the scanner does, but reject values that cannot go
+    // verbatim into a shell command (e.g. unexpanded "%h" placeholders from
+    // the session env); those fall back to tuxedo's default location.
+    var envDir = Quickshell.env("TODO_DIR")
+    if (envDir && envDir.charAt(0) === "/" && envDir.indexOf("%") === -1 && envDir.indexOf("'") === -1)
+      return "'" + envDir + "'"
+    return '$HOME/Documents/todo'
+  }
+
+  function completeTask(key) {
+    // The script re-reads todo.txt and resolves the content hash to the
+    // task's current line, so edits between scan and press cannot `do` the
+    // wrong task. do/archive shift lines either way — rescan after.
+    var h = String(key || "")
+    if (!h) return
+    doProc.command = [
+      "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
+      "complete", "--hash", h
+    ]
+    if (!doProc.running) doProc.running = true
+  }
+
+  function onDoneResult(raw) {
     delayedRefresh.restart()
+    var res = null
+    try { res = JSON.parse(String(raw || "{}")) } catch (e) { res = null }
+    if (!res || res.ok !== true)
+      sendNotification("Tuxedo", "Task changed before completing — list refreshed")
   }
 
   function launchTuxedo(asFloat) {
-    // Force a sane TODO_DIR: the session env may carry an unexpanded "%h"
-    // placeholder, and terminals running a command bypass interactive rc files.
     // asFloat=true uses the tuxedo-float class (pop-up rule); false opens a
     // regular tiled window.
     var cls = asFloat ? " --class tuxedo-float" : ""
-    root.bar.run('TODO_DIR="$HOME/Documents/todo" kitty' + cls + ' bash -lc "exec tuxedo"')
+    root.bar.run('TODO_DIR=' + shTodoDir() + ' kitty' + cls + ' bash -lc "exec tuxedo"')
   }
 
   // --- keyboard cursor ------------------------------------------------------
@@ -164,7 +190,7 @@ Panel {
   function activateCursor(which) {
     root.keyboardMode = true
     var i = which === "win" ? root.winCursor : root.panelCursor
-    if (i >= 0 && i < root.sortedTasks.length) root.completeTask(root.sortedTasks[i].n)
+    if (i >= 0 && i < root.sortedTasks.length) root.completeTask(root.sortedTasks[i].key)
   }
 
   function ensureVisible(which) {
@@ -195,7 +221,7 @@ Panel {
     var next = cloneObject(source, {}) || {}
     var interval = Number(next.refreshIntervalSec === undefined || next.refreshIntervalSec === null ? 60 : next.refreshIntervalSec)
     next.refreshIntervalSec = Math.round(clamp(isFinite(interval) ? interval : 60, 30, 3600))
-    next.alwaysShow = next.alwaysShow === true
+    next.alwaysShow = next.alwaysShow !== false
     next.notifyOnDue = next.notifyOnDue !== false
     next.digestEnabled = next.digestEnabled === true
     var hour = Number(next.digestTimeHour === undefined || next.digestTimeHour === null ? 9 : next.digestTimeHour)
@@ -265,13 +291,14 @@ Panel {
   }
 
   function adjustSettingsField(dir) {
+    // Nudge the draft, never the SpinBox directly: NumberField binds
+    // spin.value to its value property, and an imperative write would break
+    // that binding for the rest of the session.
     var it = currentSettingsItem()
-    if (!it || (it !== digestHourField && it !== refreshField && it !== doneLimitField)) return
-    var spin = it.field
-    var v = clamp(spin.value + dir * spin.stepSize, spin.from, spin.to)
-    if (v === spin.value) return
-    spin.value = v
-    it.modified(v)
+    if (!it || !it.settingKey || !it.field) return
+    var f = it.field
+    var v = clamp(Math.round(Number(draftValue(it.settingKey, f.value))) + dir * f.stepSize, f.from, f.to)
+    setDraftValue(it.settingKey, v)
   }
 
   function toggleHelp() {
@@ -296,13 +323,13 @@ Panel {
     if (button === Qt.MiddleButton) { root.winOpen = !root.winOpen; if (root.winOpen) refresh(); return }
     if (opened && !settingsMode) { close(); return }
     showMain()
+    // onOpenedChanged kicks off the rescan; no second spawn here.
     open()
-    refresh()
   }
 
   onOpenedChanged: { if (opened) refresh() }
 
-  visible: root.dueCount > 0 || setting("alwaysShow", false) === true
+  visible: root.dueCount > 0 || setting("alwaysShow", true) === true
   implicitWidth: visible ? button.implicitWidth : 0
   implicitHeight: visible ? button.implicitHeight : 0
 
@@ -332,6 +359,14 @@ Panel {
   Process {
     id: markDigestProc
     stdout: StdioCollector { waitForEnd: true }
+  }
+
+  Process {
+    id: doProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.onDoneResult(text)
+    }
   }
 
   WidgetButton {
@@ -540,7 +575,7 @@ Panel {
                 fontFamily: root.fontFamily
                 overdueColor: root.overdueColor
                 todayColor: root.todayColor
-                onDoneRequested: root.completeTask(modelData.n)
+                onDoneRequested: root.completeTask(modelData.key)
                 Layout.leftMargin: Style.space(4)
                 Layout.rightMargin: Style.space(4)
                 Layout.bottomMargin: Style.space(2)
@@ -625,6 +660,7 @@ Panel {
 
                 NumberField {
                   id: digestHourField
+                  property string settingKey: "digestTimeHour"
                   label: "Digest hour (0-23)"
                   value: Number(root.draftValue("digestTimeHour", 9))
                   from: 0
@@ -639,6 +675,7 @@ Panel {
 
                 NumberField {
                   id: refreshField
+                  property string settingKey: "refreshIntervalSec"
                   label: "Rescan every (seconds)"
                   value: Number(root.draftValue("refreshIntervalSec", 60))
                   from: 30
@@ -665,7 +702,7 @@ Panel {
                   id: alwaysShowToggle
                   label: "Always show icon"
                   description: checked ? "Icon visible even with nothing due" : "Icon hidden until something is due"
-                  checked: root.draftValue("alwaysShow", false) === true
+                  checked: root.draftValue("alwaysShow", true) === true
                   foreground: root.fg
                   accent: Color.accent
                   fontFamily: root.fontFamily
@@ -686,6 +723,7 @@ Panel {
 
                 NumberField {
                   id: doneLimitField
+                  property string settingKey: "doneTaskLimit"
                   label: "Completed tasks shown (1-50)"
                   value: Number(root.draftValue("doneTaskLimit", 10))
                   from: 1
@@ -746,16 +784,16 @@ Panel {
         }
       }
 
-        Text {
-          visible: root.showHelp
-          Layout.fillWidth: true
-          text: root.settingsMode
-            ? "j/k select · enter toggle · ←→ adjust · s save · esc close"
-            : "↑↓ / jk select · enter done · r refresh · s settings · esc close"
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          horizontalAlignment: Text.AlignHCenter
+      Text {
+        visible: root.showHelp
+        Layout.fillWidth: true
+        text: root.settingsMode
+          ? "j/k select · enter toggle · ←→ adjust · s save · esc close"
+          : "↑↓ / jk select · enter done · r refresh · s settings · esc close"
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        horizontalAlignment: Text.AlignHCenter
       }
     }
   }
@@ -867,8 +905,8 @@ Panel {
   IpcHandler {
     target: "niziul.tuxedo.window"
 
-    function toggle(): void { root.winOpen = !root.winOpen }
-    function open(): void { root.winOpen = true }
+    function toggle(): void { root.winOpen = !root.winOpen; if (root.winOpen) root.refresh() }
+    function open(): void { if (!root.winOpen) { root.winOpen = true; root.refresh() } }
     function close(): void { root.winOpen = false }
   }
 
@@ -1053,7 +1091,7 @@ Panel {
                   fontFamily: root.fontFamily
                   overdueColor: root.overdueColor
                   todayColor: root.todayColor
-                  onDoneRequested: root.completeTask(modelData.n)
+                  onDoneRequested: root.completeTask(modelData.key)
                 }
               }
 

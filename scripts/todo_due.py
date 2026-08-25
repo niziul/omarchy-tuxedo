@@ -5,6 +5,7 @@ Usage:
   todo_due.py scan [--projects p1,p2] [--state-file PATH] [--notify-window-hours N]
                    [--done-limit N]
   todo_due.py mark-digest --state-file PATH --date YYYY-MM-DD
+  todo_due.py complete --hash HASH16
 
 Reads $TODO_DIR/todo.txt (fallback ~/Documents/todo), finds open tasks whose
 due: tag is today or overdue. Also lists recent completed tasks from the
@@ -12,6 +13,10 @@ sibling done.txt (--done-limit caps how many, 0 disables). With --state-file
 it also tracks which tasks already triggered a notification so shell restarts
 don't re-spam, and returns only genuinely fresh dues in "notify". Prints JSON
 to stdout.
+
+`complete` closes the scan-to-click race: it re-reads todo.txt, resolves the
+content hash emitted by `scan` to the task's CURRENT line number, then runs
+`tuxedo do N && tuxedo archive` itself.
 """
 
 import argparse
@@ -19,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, time as dtime
 from pathlib import Path
@@ -152,10 +158,16 @@ def cmd_scan(args) -> None:
 
             pri_m = PRI_RE.match(stripped)
             cre_m = CREATED_RE.match(stripped)
+            # Dues always emit as zero-padded local ISO (date-only ones become
+            # T23:59 = end of day, which also keeps JS parsing them as local
+            # rather than UTC); allDay flags the absence of a real time.
+            content_hash = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16]
             task = {
                 "n": n,
+                "key": content_hash,
                 "text": clean_text(stripped),
                 "due": due.strftime("%Y-%m-%dT%H:%M"),
+                "allDay": m.group(2) is None,
                 "overdue": due < now,
                 "today": due.date() == now.date(),
                 "projects": projects,
@@ -169,7 +181,7 @@ def cmd_scan(args) -> None:
             # Dedup key derived from task content, not its line number:
             # `tuxedo archive` sweeps done tasks into done.txt and shifts
             # line numbers between scans, which would corrupt n-based keys.
-            key = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] + "|" + m.group(0)
+            key = content_hash + "|" + m.group(0)
             if due <= now and window_start <= due and key not in notified_set:
                 notify.append(task)
                 fresh_keys.append(key)
@@ -185,7 +197,42 @@ def cmd_scan(args) -> None:
         "todayCount": sum(1 for t in tasks if t["today"]),
         "notify": notify,
         "doneTasks": scan_done(tf.parent / "done.txt", filters, args.done_limit),
+        # persisted digest marker so QML does not re-fire after a shell restart
+        "digestFired": state.get("digest", {}).get(now.strftime("%Y-%m-%d")) is True,
     }))
+
+
+def cmd_complete(args: argparse.Namespace) -> None:
+    """Resolve a scan-emitted content hash to the task's CURRENT line and
+    complete it. Re-reading todo.txt here (instead of trusting the line
+    number captured at scan time) closes the race where edits between scan
+    and click would `tuxedo do` the wrong task."""
+    tf = todo_file()
+    target = None
+    with tf.open(encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("x "):
+                continue
+            if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
+                target = n
+                break
+
+    if target is None:
+        print(json.dumps({"ok": False, "error": "task not found (file changed since scan?)"}))
+        return
+
+    env = dict(os.environ)
+    # Run tuxedo against the very directory we just scanned, whatever the
+    # session env claimed.
+    env["TODO_DIR"] = str(tf.parent)
+    run = subprocess.run(["tuxedo", "do", str(target)], env=env, capture_output=True, text=True)
+    ok = run.returncode == 0
+    archived = False
+    if ok:
+        arch = subprocess.run(["tuxedo", "archive"], env=env, capture_output=True, text=True)
+        archived = arch.returncode == 0
+    print(json.dumps({"ok": ok, "line": target, "archived": archived}))
 
 
 def main() -> None:
@@ -204,6 +251,9 @@ def main() -> None:
     d.add_argument("--state-file", required=True)
     d.add_argument("--date", required=True, help="YYYY-MM-DD")
 
+    c = sub.add_parser("complete")
+    c.add_argument("--hash", required=True, help="16-hex content hash emitted by scan")
+
     args = ap.parse_args()
     if args.cmd == "scan":
         cmd_scan(args)
@@ -212,6 +262,8 @@ def main() -> None:
         state.setdefault("digest", {})[args.date] = True
         save_state(args.state_file, state)
         print(json.dumps({"ok": True}))
+    elif args.cmd == "complete":
+        cmd_complete(args)
 
 
 if __name__ == "__main__":
