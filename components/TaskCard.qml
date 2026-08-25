@@ -1,0 +1,163 @@
+// One todo.txt task as a card. Pure presentational — no scanner, process,
+// or state mutation. The host (bar panel or standalone window) injects
+// theming, drives `selected`, and reacts to doneRequested().
+
+import QtQuick
+import QtQuick.Layouts
+import qs.Commons
+import qs.Ui
+import "../Model.js" as Model
+
+BorderSurface {
+  id: card
+
+  required property var modelData
+  property bool selected: false
+  signal doneRequested()
+
+  // Injected by the container so cards follow the bar's foreground.
+  property color fg: Color.foreground
+  property color dim: Qt.alpha(Color.foreground, 0.62)
+  property string fontFamily: Style.font.family
+  property color overdueColor: "#f87171"
+  property color todayColor: "#4ade80"
+
+  Layout.fillWidth: true
+  color: selected ? Qt.rgba(fg.r, fg.g, fg.b, 0.085) : Qt.rgba(fg.r, fg.g, fg.b, 0.055)
+  borderSpec: Border.flat(Qt.rgba(fg.r, fg.g, fg.b, 0.08), Math.max(1, Style.normalBorderWidth))
+  Behavior on color { ColorAnimation { duration: 120 } }
+  radius: Style.cornerRadius
+  padding: Style.space(10)
+  implicitHeight: contentCol.implicitHeight + contentTopInset + contentBottomInset
+
+  ColumnLayout {
+    id: contentCol
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.top: parent.top
+    anchors.bottom: parent.bottom
+    anchors.topMargin: card.contentTopInset
+    anchors.bottomMargin: card.contentBottomInset
+    anchors.leftMargin: card.contentLeftInset
+    anchors.rightMargin: card.contentRightInset
+    spacing: Style.space(6)
+
+    // top row: due time on the left, created date on the right
+    RowLayout {
+      spacing: Style.space(8)
+      Layout.fillWidth: true
+
+      Text {
+        Layout.fillWidth: true
+        text: "due " + Model.relativeDue(card.modelData.due).label
+        color: {
+          var state = Model.relativeDue(card.modelData.due).state
+          return state === "overdue" ? card.overdueColor : (state === "today" ? card.todayColor : card.dim)
+        }
+        font.family: card.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+      }
+
+      Chip {
+        visible: String(card.modelData.created) !== ""
+        label: "created " + card.modelData.created
+        fg: card.fg
+        dim: card.dim
+        fontFamily: card.fontFamily
+      }
+    }
+
+    // main text — carousels through its full content on hover / selection
+    MarqueeText {
+      Layout.fillWidth: true
+      text: card.modelData.text
+      textColor: card.fg
+      fontFamily: card.fontFamily
+      fontSize: Style.font.body
+      active: card.selected
+    }
+
+    // bottom row: schedule + tag chips on the left, done action pinned right
+    Item {
+      id: footerRow
+      Layout.fillWidth: true
+      implicitHeight: Math.max(tagFlow.implicitHeight, doneButton.implicitHeight)
+
+      Flow {
+        id: tagFlow
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.right: parent.right
+        // reserve the done button's width so wrapped chips never slide under it
+        anchors.rightMargin: doneButton.width + Style.space(8)
+        spacing: 4
+
+        Chip {
+          visible: String(card.modelData.priority) !== ""
+          label: "(" + card.modelData.priority + ")"
+          tint: "#fbbf24"
+          tinted: true
+          fg: card.fg
+          dim: card.dim
+          fontFamily: card.fontFamily
+        }
+
+        Repeater {
+          model: card.modelData.projects
+
+          delegate: Chip {
+            required property string modelData
+            label: "+" + modelData
+            tint: "#93c5fd"
+            tinted: true
+            fg: card.fg
+            dim: card.dim
+            fontFamily: card.fontFamily
+          }
+        }
+
+        Repeater {
+          model: card.modelData.contexts
+
+          delegate: Chip {
+            required property string modelData
+            label: "@" + modelData
+            tint: "#c4b5fd"
+            tinted: true
+            fg: card.fg
+            dim: card.dim
+            fontFamily: card.fontFamily
+          }
+        }
+      }
+
+      Button {
+        id: doneButton
+        anchors.right: parent.right
+        anchors.top: parent.top
+        text: "\u2713"
+        tooltipText: "Mark done (tuxedo do " + card.modelData.n + " + archive)"
+        foreground: card.fg
+        fontFamily: card.fontFamily
+        fontSize: Style.font.body
+        horizontalPadding: Style.spacing.controlPaddingX
+        verticalPadding: Style.spacing.controlPaddingY
+        onClicked: card.doneRequested()
+      }
+    }
+  }
+
+  // separated focus ring — floats just inside the card edge
+  Rectangle {
+    visible: card.selected
+    anchors.fill: parent
+    anchors.margins: Style.space(3)
+    radius: Math.max(0, card.radius - Style.space(2))
+    color: "transparent"
+    border.color: Qt.alpha(Color.accent, 0.45)
+    border.width: Math.max(1, Style.normalBorderWidth)
+
+    Behavior on opacity { NumberAnimation { duration: 120 } }
+  }
+}

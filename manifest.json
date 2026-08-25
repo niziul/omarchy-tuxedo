@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "id": "niziul.tuxedo",
+  "name": "Tuxedo Tasks",
+  "version": "1.2.0",
+  "author": "niziul",
+  "license": "MIT",
+  "description": "todo.txt due-task indicator with due-time notifications and a daily digest.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Tuxedo Tasks",
+    "description": "Shows due/overdue tasks from $TODO_DIR/todo.txt (tuxedo) and notifies at due time.",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaults": {
+      "refreshIntervalSec": 60,
+      "alwaysShow": true,
+      "notifyOnDue": true,
+      "digestEnabled": false,
+      "digestTimeHour": 9,
+      "filterProjects": "",
+      "showDoneTasks": false,
+      "doneTaskLimit": 10
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Rescan interval (seconds)",
+        "min": 30,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 60
+      },
+      {
+        "key": "alwaysShow",
+        "type": "boolean",
+        "label": "Always show icon",
+        "defaultValue": true
+      },
+      {
+        "key": "notifyOnDue",
+        "type": "boolean",
+        "label": "Notify when a task's due time passes",
+        "defaultValue": true
+      },
+      {
+        "key": "digestEnabled",
+        "type": "boolean",
+        "label": "Daily digest notification",
+        "defaultValue": false
+      },
+      {
+        "key": "digestTimeHour",
+        "type": "integer",
+        "label": "Digest hour (0-23)",
+        "min": 0,
+        "max": 23,
+        "step": 1,
+        "defaultValue": 9
+      },
+      {
+        "key": "filterProjects",
+        "type": "string",
+        "label": "Only track these +projects (comma-separated, empty = all)",
+        "defaultValue": ""
+      },
+      {
+        "key": "showDoneTasks",
+        "type": "boolean",
+        "label": "Show recently completed tasks from done.txt",
+        "defaultValue": false
+      },
+      {
+        "key": "doneTaskLimit",
+        "type": "integer",
+        "label": "Completed tasks shown (1-50)",
+        "min": 1,
+        "max": 50,
+        "step": 5,
+        "defaultValue": 10
+      }
+    ]
+  }
+}
