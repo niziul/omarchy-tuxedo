@@ -372,7 +372,10 @@ Panel {
     draftSettings = next
     root.settings = next
     updateDoneNavCount()
-    saveSettingsProc.command = ["python3", "-c", "import json,os;d='" + JSON.stringify(next).replace(/'/g, "\\'") + "';os.makedirs(os.path.expanduser('~/.cache/tuxedo-plugin'),exist_ok=True);open(os.path.expanduser('~/.cache/tuxedo-plugin/settings.json'),'w').write(d)"]
+    saveSettingsProc.command = [
+      "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
+      "write-file", "--path", root.settingsFile, "--json", JSON.stringify(next)
+    ]
     if (!saveSettingsProc.running) saveSettingsProc.running = true
     if (canPersistSettings()) {
       bar.shell.updateEntryInline(root.moduleName, next)
@@ -431,7 +434,10 @@ Panel {
   }
 
   Component.onCompleted: {
-    loadSettingsProc.command = ["cat", root.settingsFile]
+    loadSettingsProc.command = [
+      "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
+      "read-file", "--path", root.settingsFile
+    ]
     if (!loadSettingsProc.running) loadSettingsProc.running = true
   }
 

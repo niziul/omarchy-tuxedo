@@ -7,6 +7,8 @@ Usage:
   todo_due.py mark-digest --state-file PATH --date YYYY-MM-DD
   todo_due.py complete --hash HASH16
   todo_due.py restore --hash HASH16
+  todo_due.py read-file --path PATH
+  todo_due.py write-file --path PATH --json JSON
 
 Reads $TODO_DIR/todo.txt (fallback ~/Documents/todo), finds open tasks whose
 due: tag is today or overdue. Also lists recent completed tasks from the
@@ -23,13 +25,17 @@ todo.txt (dropping the "x <completed-date>" prefix).
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
+import select
+import stat as statmod
 import subprocess
 import sys
-from datetime import datetime, timedelta, time as dtime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 DUE_RE = re.compile(r"\bdue:(\d{4}-\d{2}-\d{2})(?:[T ](\d{1,2}:\d{2}))?")
@@ -41,10 +47,208 @@ CONTEXT_RE = re.compile(r"(?<!\S)@([\w-]+)")
 DONE_RE = re.compile(r"^x\s+(?:(\d{4}-\d{2}-\d{2})\s+(.*))?$")
 STATE_LIMIT = 600
 MAX_FILE_LINES = 5000
+MAX_LINE_BYTES = 8192
 MAX_TASKS = 500
-MAX_STATE_BYTES = 1_048_576  # 1 MB
+MAX_TODO_BYTES = 8 * 1024 * 1024
+MAX_STATE_BYTES = 1_048_576
+MAX_SETTINGS_BYTES = 65536
+MAX_STDOUT_BYTES = 524288
 SUBPROCESS_TIMEOUT = 30
-SUBPROCESS_OUTPUT_LIMIT = 65536  # 64 KB
+SUBPROCESS_OUTPUT_LIMIT = 65536
+
+
+def _open_flags(base: int) -> int:
+    flags = base | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    return flags
+
+
+def read_bounded_regular_file(path, max_bytes: int) -> bytes:
+    fd = os.open(os.fspath(path), _open_flags(os.O_RDONLY))
+    try:
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        if st.st_size > max_bytes:
+            raise OSError(errno.EFBIG, "file too large", os.fspath(path))
+        chunks = []
+        n = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - n + 1))
+            if not chunk:
+                break
+            n += len(chunk)
+            if n > max_bytes:
+                raise OSError(errno.EFBIG, "file too large", os.fspath(path))
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def split_lines(data: bytes, max_lines: int = MAX_FILE_LINES) -> list:
+    lines = []
+    start = 0
+    length = len(data)
+    while start < length and len(lines) < max_lines:
+        nl = data.find(b"\n", start)
+        if nl == -1:
+            lines.append(data[start:])
+            break
+        lines.append(data[start:nl + 1])
+        start = nl + 1
+    return lines
+
+
+def iter_bounded_lines(data: bytes, max_line_bytes: int = MAX_LINE_BYTES,
+                       max_lines: int = MAX_FILE_LINES):
+    for n, raw in enumerate(split_lines(data, max_lines), 1):
+        if len(raw) > max_line_bytes:
+            continue
+        yield n, raw.decode("utf-8", errors="replace")
+
+
+def write_regular_file_atomic(path, data: bytes) -> None:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(os.fspath(tmp), flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        try:
+            st = os.lstat(dest)
+            if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
+                raise OSError(errno.ELOOP, "refusing non-regular destination", os.fspath(dest))
+        except FileNotFoundError:
+            pass
+        os.replace(tmp, dest)
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def append_regular_file(path, text: str) -> None:
+    fd = os.open(os.fspath(path), _open_flags(os.O_WRONLY | os.O_APPEND))
+    try:
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def emit_json(payload) -> None:
+    blob = json.dumps(payload, ensure_ascii=False)
+    data = blob.encode("utf-8")
+    if len(data) > MAX_STDOUT_BYTES and isinstance(payload, dict):
+        for key in ("notify", "doneTasks", "tasks"):
+            if not isinstance(payload.get(key), list):
+                continue
+            while payload[key] and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > MAX_STDOUT_BYTES:
+                payload[key].pop()
+        if isinstance(payload.get("tasks"), list):
+            payload["overdueCount"] = sum(1 for t in payload["tasks"] if t.get("overdue"))
+            payload["todayCount"] = sum(1 for t in payload["tasks"] if t.get("today"))
+        blob = json.dumps(payload, ensure_ascii=False)
+        data = blob.encode("utf-8")
+    if len(data) > MAX_STDOUT_BYTES:
+        data = json.dumps({"ok": False, "error": "output too large"}).encode("utf-8")
+    sys.stdout.buffer.write(data + b"\n")
+
+
+def run_capped(argv, *, env=None, timeout=SUBPROCESS_TIMEOUT,
+               max_out=SUBPROCESS_OUTPUT_LIMIT):
+    proc = subprocess.Popen(
+        argv,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    exceeded = False
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            ready, _, _ = select.select([proc.stdout], [], [], min(0.2, remaining))
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                room = max_out - len(buf)
+                if room <= 0 or len(chunk) > room:
+                    buf.extend(chunk[:max(0, room)])
+                    exceeded = True
+                    proc.kill()
+                    break
+                buf.extend(chunk)
+            elif proc.poll() is not None:
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    room = max_out - len(buf)
+                    if len(chunk) > room:
+                        buf.extend(chunk[:max(0, room)])
+                        exceeded = True
+                        break
+                    buf.extend(chunk)
+                break
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    except BaseException:
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+            proc.kill()
+            proc.wait()
+        except Exception:
+            pass
+        raise
+    if proc.stdout:
+        proc.stdout.close()
+    rc = proc.returncode if proc.returncode is not None else -1
+    return rc, bytes(buf), exceeded
+
+
+def _is_regular_nonsymlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return statmod.S_ISREG(st.st_mode)
 
 
 def todo_file() -> Path:
@@ -54,7 +258,7 @@ def todo_file() -> Path:
         Path.home() / "Documents" / "todo" / "todo.txt",
     ]
     for c in candidates:
-        if c and c.is_file():
+        if c and _is_regular_nonsymlink(c):
             return c
     raise SystemExit("no todo.txt found (set TODO_DIR)")
 
@@ -65,7 +269,6 @@ def parse_due(date_s: str, time_s: str | None) -> datetime | None:
         if time_s:
             hh, mm = (int(p) for p in time_s.split(":"))
             return datetime(y, m, d, hh, mm)
-        # date-only dues count until the end of that day
         return datetime(y, m, d, 23, 59)
     except ValueError:
         return None
@@ -82,14 +285,11 @@ def load_state(path: str) -> dict:
     if not path:
         return {}
     try:
-        p = Path(path)
-        if p.exists() and p.stat().st_size > MAX_STATE_BYTES:
-            return {}
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return data
-    except (OSError, json.JSONDecodeError):
+        data = read_bounded_regular_file(path, MAX_STATE_BYTES)
+        parsed = json.loads(data.decode("utf-8"))
+        if isinstance(parsed, dict):
+            return parsed
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         pass
     return {}
 
@@ -101,42 +301,39 @@ def save_state(path: str, state: dict) -> None:
         notified = notified[-STATE_LIMIT:]
     if len(digest) > 400:
         digest = dict(sorted(digest.items())[-400:])
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"notified": notified, "digest": digest}), encoding="utf-8")
-    tmp.replace(p)
+    payload = json.dumps({"notified": notified, "digest": digest}).encode("utf-8")
+    write_regular_file_atomic(path, payload)
 
 
 def scan_done(done_path: Path, filters: set, limit: int) -> list:
-    """Recent completed tasks from done.txt, newest first."""
     tasks = []
-    if limit <= 0 or not done_path.is_file():
+    if limit <= 0:
         return tasks
-    with done_path.open(encoding="utf-8") as f:
-        for n, raw in enumerate(f, 1):
-            if n > MAX_FILE_LINES:
-                break
-            stripped = raw.strip()
-            m = DONE_RE.match(stripped)
-            if not m:
-                continue
-            completed = m.group(1) or ""
-            rest = m.group(2) or ""
-            projects = PROJECT_RE.findall(rest)
-            if filters and not any(p.lower() in filters for p in projects):
-                continue
-            pri_m = PRI_RE.match(rest)
-            tasks.append({
-                # content hash of the whole archived line; completion date is
-                # frozen once archived, so the key is stable across scans
-                "key": hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16],
-                "completed": completed,
-                "text": clean_text(rest),
-                "projects": projects,
-                "contexts": CONTEXT_RE.findall(rest),
-                "priority": pri_m.group(1) if pri_m else "",
-            })
+    try:
+        data = read_bounded_regular_file(done_path, MAX_TODO_BYTES)
+    except OSError:
+        return tasks
+    for _n, raw in iter_bounded_lines(data):
+        stripped = raw.strip()
+        m = DONE_RE.match(stripped)
+        if not m:
+            continue
+        completed = m.group(1) or ""
+        rest = m.group(2) or ""
+        projects = PROJECT_RE.findall(rest)
+        if filters and not any(p.lower() in filters for p in projects):
+            continue
+        pri_m = PRI_RE.match(rest)
+        tasks.append({
+            "key": hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16],
+            "completed": completed,
+            "text": clean_text(rest),
+            "projects": projects,
+            "contexts": CONTEXT_RE.findall(rest),
+            "priority": pri_m.group(1) if pri_m else "",
+        })
+        if len(tasks) >= MAX_TASKS:
+            break
     tasks.sort(key=lambda t: t["completed"], reverse=True)
     return tasks[:limit]
 
@@ -157,173 +354,194 @@ def cmd_scan(args) -> None:
     notify = []
     fresh_keys = []
 
-    with tf.open(encoding="utf-8") as f:
-        for n, raw in enumerate(f, 1):
-            if n > MAX_FILE_LINES:
-                break
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("x "):
-                continue
-            m = DUE_RE.search(stripped)
-            if not m:
-                continue
-            projects = PROJECT_RE.findall(stripped)
-            if filters and not any(p.lower() in filters for p in projects):
-                continue
-            due = parse_due(m.group(1), m.group(2))
-            if due is None:
-                continue
+    try:
+        data = read_bounded_regular_file(tf, MAX_TODO_BYTES)
+    except OSError:
+        emit_json({
+            "file": str(tf),
+            "tasks": [],
+            "overdueCount": 0,
+            "todayCount": 0,
+            "notify": [],
+            "doneTasks": [],
+            "digestFired": state.get("digest", {}).get(now.strftime("%Y-%m-%d")) is True,
+        })
+        return
 
-            pri_m = PRI_RE.match(stripped)
-            cre_m = CREATED_RE.match(stripped)
-            # Dues always emit as zero-padded local ISO (date-only ones become
-            # T23:59 = end of day, which also keeps JS parsing them as local
-            # rather than UTC); allDay flags the absence of a real time.
-            content_hash = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16]
-            task = {
-                "n": n,
-                "key": content_hash,
-                "text": clean_text(stripped),
-                "due": due.strftime("%Y-%m-%dT%H:%M"),
-                "allDay": m.group(2) is None,
-                "overdue": due < now,
-                "today": due.date() == now.date(),
-                "projects": projects,
-                "contexts": CONTEXT_RE.findall(stripped),
-                "priority": pri_m.group(1) if pri_m else "",
-                "created": cre_m.group(1) if cre_m else "",
-                "raw": stripped,
-            }
-            tasks.append(task)
-            if len(tasks) >= MAX_TASKS:
-                break
+    for n, raw in iter_bounded_lines(data):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("x "):
+            continue
+        m = DUE_RE.search(stripped)
+        if not m:
+            continue
+        projects = PROJECT_RE.findall(stripped)
+        if filters and not any(p.lower() in filters for p in projects):
+            continue
+        due = parse_due(m.group(1), m.group(2))
+        if due is None:
+            continue
 
-            # Dedup key derived from task content, not its line number:
-            # `tuxedo archive` sweeps done tasks into done.txt and shifts
-            # line numbers between scans, which would corrupt n-based keys.
-            key = content_hash + "|" + m.group(0)
-            if due <= now and window_start <= due and key not in notified_set:
-                notify.append(task)
-                fresh_keys.append(key)
+        pri_m = PRI_RE.match(stripped)
+        cre_m = CREATED_RE.match(stripped)
+        content_hash = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16]
+        task = {
+            "n": n,
+            "key": content_hash,
+            "text": clean_text(stripped),
+            "due": due.strftime("%Y-%m-%dT%H:%M"),
+            "allDay": m.group(2) is None,
+            "overdue": due < now,
+            "today": due.date() == now.date(),
+            "projects": projects,
+            "contexts": CONTEXT_RE.findall(stripped),
+            "priority": pri_m.group(1) if pri_m else "",
+            "created": cre_m.group(1) if cre_m else "",
+        }
+        tasks.append(task)
+        if len(tasks) >= MAX_TASKS:
+            break
+
+        key = content_hash + "|" + m.group(0)
+        if due <= now and window_start <= due and key not in notified_set:
+            notify.append(task)
+            fresh_keys.append(key)
 
     if fresh_keys and args.state_file:
         state.setdefault("notified", []).extend(fresh_keys)
         save_state(args.state_file, state)
 
-    print(json.dumps({
+    emit_json({
         "file": str(tf),
         "tasks": tasks,
         "overdueCount": sum(1 for t in tasks if t["overdue"]),
         "todayCount": sum(1 for t in tasks if t["today"]),
         "notify": notify,
         "doneTasks": scan_done(tf.parent / "done.txt", filters, args.done_limit),
-        # persisted digest marker so QML does not re-fire after a shell restart
         "digestFired": state.get("digest", {}).get(now.strftime("%Y-%m-%d")) is True,
-    }))
+    })
 
 
 def cmd_complete(args: argparse.Namespace) -> None:
-    """Resolve a scan-emitted content hash to the task's CURRENT line and
-    complete it. Re-reading todo.txt here (instead of trusting the line
-    number captured at scan time) closes the race where edits between scan
-    and click would `tuxedo do` the wrong task."""
     tf = todo_file()
     target = None
-    with tf.open(encoding="utf-8") as f:
-        for n, raw in enumerate(f, 1):
-            if n > MAX_FILE_LINES:
-                break
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("x "):
-                continue
-            if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
-                target = n
-                break
+    try:
+        data = read_bounded_regular_file(tf, MAX_TODO_BYTES)
+    except OSError:
+        emit_json({"ok": False, "error": "todo.txt unreadable"})
+        return
+    for n, raw in iter_bounded_lines(data):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("x "):
+            continue
+        if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
+            target = n
+            break
 
     if target is None:
-        print(json.dumps({"ok": False, "error": "task not found (file changed since scan?)"}))
+        emit_json({"ok": False, "error": "task not found (file changed since scan?)"})
         return
 
     env = dict(os.environ)
-    # Run tuxedo against the very directory we just scanned, whatever the
-    # session env claimed.
     env["TODO_DIR"] = str(tf.parent)
     try:
-        run = subprocess.run(
-            ["tuxedo", "do", str(target)], env=env,
-            capture_output=True, text=True,
-            timeout=SUBPROCESS_TIMEOUT,
-        )
+        rc, _out, exceeded = run_capped(["tuxedo", "do", str(target)], env=env)
     except subprocess.TimeoutExpired:
-        print(json.dumps({"ok": False, "error": "tuxedo do timed out"}))
+        emit_json({"ok": False, "error": "tuxedo do timed out"})
         return
-    ok = run.returncode == 0
+    ok = rc == 0 and not exceeded
     archived = False
     if ok:
         try:
-            arch = subprocess.run(
-                ["tuxedo", "archive"], env=env,
-                capture_output=True, text=True,
-                timeout=SUBPROCESS_TIMEOUT,
-            )
+            arc_rc, _out, arc_ex = run_capped(["tuxedo", "archive"], env=env)
         except subprocess.TimeoutExpired:
-            print(json.dumps({"ok": False, "error": "tuxedo archive timed out"}))
+            emit_json({"ok": False, "error": "tuxedo archive timed out"})
             return
-        archived = arch.returncode == 0
-    print(json.dumps({"ok": ok, "line": target, "archived": archived}))
+        archived = arc_rc == 0 and not arc_ex
+    emit_json({"ok": ok, "line": target, "archived": archived})
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
-    """Move an archived task back to todo.txt ("un-done"). Like `complete`,
-    the hash is resolved against a fresh read of done.txt so edits between
-    scan and click cannot restore the wrong line. todo.txt is appended FIRST,
-    then done.txt is rewritten without the line — if anything dies in between
-    the worst case is the task existing in both files, never vanishing."""
     tf = todo_file()
     df = tf.parent / "done.txt"
-    if not df.is_file():
-        print(json.dumps({"ok": False, "error": "no done.txt found"}))
+    if not _is_regular_nonsymlink(df):
+        emit_json({"ok": False, "error": "no done.txt found"})
         return
 
+    try:
+        data = read_bounded_regular_file(df, MAX_TODO_BYTES)
+    except OSError:
+        emit_json({"ok": False, "error": "done.txt unreadable"})
+        return
+
+    lines = split_lines(data)
     target_idx = None
     restored_line = ""
-    with df.open(encoding="utf-8") as f:
-        for n, raw in enumerate(f, 1):
-            if n > MAX_FILE_LINES:
-                break
-            stripped = raw.strip()
-            m = DONE_RE.match(stripped)
-            if not m:
-                continue
-            if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
-                target_idx = n
-                # everything after "x <completed-date>" — priority, created
-                # date and due: tag ride along, exactly the pre-do line
-                restored_line = (m.group(2) or "").strip()
-                break
+    for n, raw_b in enumerate(lines, 1):
+        if len(raw_b) > MAX_LINE_BYTES:
+            continue
+        stripped = raw_b.decode("utf-8", errors="replace").strip()
+        m = DONE_RE.match(stripped)
+        if not m:
+            continue
+        if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
+            target_idx = n
+            restored_line = (m.group(2) or "").strip()
+            break
 
     if target_idx is None:
-        print(json.dumps({"ok": False, "error": "task not found (done.txt changed since scan?)"}))
+        emit_json({"ok": False, "error": "task not found (done.txt changed since scan?)"})
         return
     if not restored_line:
-        print(json.dumps({"ok": False, "error": "archived line has no text to restore"}))
+        emit_json({"ok": False, "error": "archived line has no text to restore"})
         return
 
-    with tf.open("a", encoding="utf-8") as f:
-        f.write(restored_line + "\n")
+    try:
+        append_regular_file(tf, restored_line + "\n")
+    except OSError:
+        emit_json({"ok": False, "error": "todo.txt not writable"})
+        return
 
-    lines = []
-    with df.open(encoding="utf-8") as f:
-        for n, raw in enumerate(f, 1):
-            if n > MAX_FILE_LINES:
-                break
-            lines.append(raw)
-    remaining = [l for i, l in enumerate(lines, 1) if i != target_idx]
-    tmp = df.with_suffix(".tmp")
-    tmp.write_text("".join(remaining), encoding="utf-8")
-    tmp.replace(df)
+    remaining = [line for i, line in enumerate(lines, 1) if i != target_idx]
+    try:
+        write_regular_file_atomic(df, b"".join(remaining))
+    except OSError:
+        emit_json({"ok": False, "error": "done.txt not writable"})
+        return
 
-    print(json.dumps({"ok": True, "line": target_idx}))
+    emit_json({"ok": True, "line": target_idx})
+
+
+def cmd_read_file(args: argparse.Namespace) -> None:
+    try:
+        data = read_bounded_regular_file(args.path, MAX_SETTINGS_BYTES)
+    except OSError:
+        sys.stdout.buffer.write(b"{}\n")
+        return
+    if len(data) > MAX_STDOUT_BYTES:
+        data = data[:MAX_STDOUT_BYTES]
+    sys.stdout.buffer.write(data if data.endswith(b"\n") else data + b"\n")
+
+
+def cmd_write_file(args: argparse.Namespace) -> None:
+    raw = args.json.encode("utf-8")
+    if len(raw) > MAX_SETTINGS_BYTES:
+        emit_json({"ok": False, "error": "payload too large"})
+        return
+    try:
+        parsed = json.loads(args.json)
+    except json.JSONDecodeError:
+        emit_json({"ok": False, "error": "invalid json"})
+        return
+    if not isinstance(parsed, dict):
+        emit_json({"ok": False, "error": "settings must be an object"})
+        return
+    try:
+        write_regular_file_atomic(args.path, json.dumps(parsed).encode("utf-8"))
+    except OSError as e:
+        emit_json({"ok": False, "error": str(e)})
+        return
+    emit_json({"ok": True})
 
 
 def main() -> None:
@@ -348,6 +566,13 @@ def main() -> None:
     r = sub.add_parser("restore")
     r.add_argument("--hash", required=True, help="16-hex content hash emitted for a done task")
 
+    rf = sub.add_parser("read-file")
+    rf.add_argument("--path", required=True)
+
+    wf = sub.add_parser("write-file")
+    wf.add_argument("--path", required=True)
+    wf.add_argument("--json", required=True)
+
     args = ap.parse_args()
     if args.cmd == "scan":
         cmd_scan(args)
@@ -355,11 +580,15 @@ def main() -> None:
         state = load_state(args.state_file)
         state.setdefault("digest", {})[args.date] = True
         save_state(args.state_file, state)
-        print(json.dumps({"ok": True}))
+        emit_json({"ok": True})
     elif args.cmd == "complete":
         cmd_complete(args)
     elif args.cmd == "restore":
         cmd_restore(args)
+    elif args.cmd == "read-file":
+        cmd_read_file(args)
+    elif args.cmd == "write-file":
+        cmd_write_file(args)
 
 
 if __name__ == "__main__":
