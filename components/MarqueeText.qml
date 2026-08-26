@@ -34,6 +34,7 @@ Item {
     anchors.verticalCenter: parent.verticalCenter
     x: 0
     text: root.text
+    textFormat: Text.PlainText
     color: root.textColor
     font.family: root.fontFamily
     font.pixelSize: root.fontSize

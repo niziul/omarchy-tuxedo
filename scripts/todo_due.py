@@ -40,6 +40,11 @@ PROJECT_RE = re.compile(r"(?<!\S)\+([\w-]+)")
 CONTEXT_RE = re.compile(r"(?<!\S)@([\w-]+)")
 DONE_RE = re.compile(r"^x\s+(?:(\d{4}-\d{2}-\d{2})\s+(.*))?$")
 STATE_LIMIT = 600
+MAX_FILE_LINES = 5000
+MAX_TASKS = 500
+MAX_STATE_BYTES = 1_048_576  # 1 MB
+SUBPROCESS_TIMEOUT = 30
+SUBPROCESS_OUTPUT_LIMIT = 65536  # 64 KB
 
 
 def todo_file() -> Path:
@@ -77,6 +82,9 @@ def load_state(path: str) -> dict:
     if not path:
         return {}
     try:
+        p = Path(path)
+        if p.exists() and p.stat().st_size > MAX_STATE_BYTES:
+            return {}
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
@@ -106,7 +114,9 @@ def scan_done(done_path: Path, filters: set, limit: int) -> list:
     if limit <= 0 or not done_path.is_file():
         return tasks
     with done_path.open(encoding="utf-8") as f:
-        for raw in f:
+        for n, raw in enumerate(f, 1):
+            if n > MAX_FILE_LINES:
+                break
             stripped = raw.strip()
             m = DONE_RE.match(stripped)
             if not m:
@@ -149,6 +159,8 @@ def cmd_scan(args) -> None:
 
     with tf.open(encoding="utf-8") as f:
         for n, raw in enumerate(f, 1):
+            if n > MAX_FILE_LINES:
+                break
             stripped = raw.strip()
             if not stripped or stripped.startswith("x "):
                 continue
@@ -183,6 +195,8 @@ def cmd_scan(args) -> None:
                 "raw": stripped,
             }
             tasks.append(task)
+            if len(tasks) >= MAX_TASKS:
+                break
 
             # Dedup key derived from task content, not its line number:
             # `tuxedo archive` sweeps done tasks into done.txt and shifts
@@ -217,6 +231,8 @@ def cmd_complete(args: argparse.Namespace) -> None:
     target = None
     with tf.open(encoding="utf-8") as f:
         for n, raw in enumerate(f, 1):
+            if n > MAX_FILE_LINES:
+                break
             stripped = raw.strip()
             if not stripped or stripped.startswith("x "):
                 continue
@@ -232,11 +248,27 @@ def cmd_complete(args: argparse.Namespace) -> None:
     # Run tuxedo against the very directory we just scanned, whatever the
     # session env claimed.
     env["TODO_DIR"] = str(tf.parent)
-    run = subprocess.run(["tuxedo", "do", str(target)], env=env, capture_output=True, text=True)
+    try:
+        run = subprocess.run(
+            ["tuxedo", "do", str(target)], env=env,
+            capture_output=True, text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        print(json.dumps({"ok": False, "error": "tuxedo do timed out"}))
+        return
     ok = run.returncode == 0
     archived = False
     if ok:
-        arch = subprocess.run(["tuxedo", "archive"], env=env, capture_output=True, text=True)
+        try:
+            arch = subprocess.run(
+                ["tuxedo", "archive"], env=env,
+                capture_output=True, text=True,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            print(json.dumps({"ok": False, "error": "tuxedo archive timed out"}))
+            return
         archived = arch.returncode == 0
     print(json.dumps({"ok": ok, "line": target, "archived": archived}))
 
@@ -257,6 +289,8 @@ def cmd_restore(args: argparse.Namespace) -> None:
     restored_line = ""
     with df.open(encoding="utf-8") as f:
         for n, raw in enumerate(f, 1):
+            if n > MAX_FILE_LINES:
+                break
             stripped = raw.strip()
             m = DONE_RE.match(stripped)
             if not m:
@@ -280,7 +314,10 @@ def cmd_restore(args: argparse.Namespace) -> None:
 
     lines = []
     with df.open(encoding="utf-8") as f:
-        lines = f.readlines()
+        for n, raw in enumerate(f, 1):
+            if n > MAX_FILE_LINES:
+                break
+            lines.append(raw)
     remaining = [l for i, l in enumerate(lines, 1) if i != target_idx]
     tmp = df.with_suffix(".tmp")
     tmp.write_text("".join(remaining), encoding="utf-8")

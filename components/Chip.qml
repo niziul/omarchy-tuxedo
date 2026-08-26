@@ -30,6 +30,7 @@ Rectangle {
     id: chipLabel
     anchors.centerIn: parent
     text: chip.label
+    textFormat: Text.PlainText
     color: chip.tinted ? chip.tint : chip.dim
     font.family: chip.fontFamily
     font.pixelSize: Style.font.caption

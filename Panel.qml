@@ -116,6 +116,14 @@ Panel {
     Quickshell.execDetached([root.notifyBin, title, body])
   }
 
+  // Defense-in-depth: cap collected process output at 512 KB to guard against
+  // a compromised or bloated scanner script filling the shell's memory.
+  readonly property int maxStdioBytes: 524288
+  function truncateStdio(raw) {
+    var s = String(raw || "")
+    return s.length > root.maxStdioBytes ? s.substring(0, root.maxStdioBytes) : s
+  }
+
   function maybeDigest(parsed) {
     if (setting("digestEnabled", false) !== true) return
     var today = Qt.formatDate(new Date(), "yyyy-MM-dd")
@@ -411,7 +419,7 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         try {
-          var data = JSON.parse(text)
+          var data = JSON.parse(root.truncateStdio(text))
           if (data && Object.keys(data).length > 0) root.settings = data
         } catch (e) {}
       }
@@ -431,7 +439,7 @@ Panel {
     id: scanProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.onScan(text)
+      onStreamFinished: root.onScan(root.truncateStdio(text))
     }
   }
 
@@ -444,7 +452,7 @@ Panel {
     id: doProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.onDoneResult(text)
+      onStreamFinished: root.onDoneResult(root.truncateStdio(text))
     }
   }
 
@@ -452,7 +460,7 @@ Panel {
     id: restoreProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.onRestoreResult(text)
+      onStreamFinished: root.onRestoreResult(root.truncateStdio(text))
     }
   }
 

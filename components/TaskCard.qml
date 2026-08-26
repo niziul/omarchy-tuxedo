@@ -58,6 +58,7 @@ BorderSurface {
       Text {
         Layout.fillWidth: true
         text: "due " + card.dueInfo.label
+        textFormat: Text.PlainText
         color: card.dueInfo.state === "overdue" ? card.overdueColor : (card.dueInfo.state === "today" ? card.todayColor : card.dim)
         font.family: card.fontFamily
         font.pixelSize: Style.font.bodySmall
