@@ -2,7 +2,7 @@
 
 A `todo.txt` due-task indicator for the Omarchy Quattro bar, with due-time notifications and a daily digest.
 
-Reads tasks from `$TODO_DIR/todo.txt` ([tuxedo](https://github.com/tuxedo-journal/tuxedo)), surfaces anything due today or overdue, and notifies you when a task's due time passes. Optional daily digest gives a morning summary.
+Reads tasks from `$TODO_DIR/todo.txt` ([tuxedo](https://github.com/webstonehq/tuxedo/)), surfaces anything due today or overdue, and notifies you when a task's due time passes. Optional daily digest gives a morning summary.
 
 ![Tuxedo Tasks](preview.png)
 
@@ -57,7 +57,7 @@ All settings are accessible from the settings panel (right-click or press `s` in
 
 ## Requirements
 
-- [tuxedo](https://github.com/tuxedo-journal/tuxedo) CLI (`tuxedo`) installed and on `$PATH`
+- [tuxedo](https://github.com/webstonehq/tuxedo/) CLI (`tuxedo`) installed and on `$PATH`
 - `$TODO_DIR/todo.txt` with `due:YYYY-MM-DD` or `due:YYYY-MM-DDTHH:MM` tags
 - Python 3 (for the scanner script)
 
