@@ -4,6 +4,8 @@ A `todo.txt` due-task indicator for the Omarchy Quattro bar, with due-time notif
 
 Reads tasks from `$TODO_DIR/todo.txt` ([tuxedo](https://github.com/tuxedo-journal/tuxedo)), surfaces anything due today or overdue, and notifies you when a task's due time passes. Optional daily digest gives a morning summary.
 
+![Tuxedo Tasks](preview.png)
+
 ## Features
 
 - Due/overdue task indicator in the bar (badge count + icon)
