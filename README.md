@@ -1,0 +1,70 @@
+# Tuxedo Tasks
+
+A `todo.txt` due-task indicator for the Omarchy Quattro bar, with due-time notifications and a daily digest.
+
+Reads tasks from `$TODO_DIR/todo.txt` ([tuxedo](https://github.com/tuxedo-journal/tuxedo)), surfaces anything due today or overdue, and notifies you when a task's due time passes. Optional daily digest gives a morning summary.
+
+## Features
+
+- Due/overdue task indicator in the bar (badge count + icon)
+- Desktop notifications when a task becomes due
+- Optional daily digest notification at a configurable hour
+- Recently completed tasks section (from `done.txt`)
+- Project filtering (`+tags`)
+- Keyboard-first navigation (jk/↑↓, enter to complete/restore, s for settings)
+- Middle-click opens a free-floating quickshell window
+
+## Install
+
+```sh
+omarchy plugin add https://github.com/niziul/omarchy-tuxedo.git --enable
+```
+
+## Usage
+
+- **Left click** — open the task list popup
+- **Right click** — open settings
+- **Middle click** — open a free-floating window
+
+### Keyboard shortcuts (popup & window)
+
+| Key | Action |
+|-----|--------|
+| `j` / `↓` | Move selection down |
+| `k` / `↑` | Move selection up |
+| `enter` | Complete selected task (or restore a done task) |
+| `r` | Refresh scan |
+| `s` | Toggle settings / save settings |
+| `?` | Toggle help |
+| `esc` | Close popup |
+
+## Configuration
+
+All settings are accessible from the settings panel (right-click or press `s` in the popup). Settings persist per-widget instance in `~/.cache/tuxedo-plugin/settings.json`.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Rescan interval | 60s | How often to re-read `todo.txt` (30–3600) |
+| Always show icon | on | Keep the bar icon visible even with nothing due |
+| Notify on due | on | Desktop notification when a task's due time passes |
+| Daily digest | off | One summary notification per day |
+| Digest hour | 9 | Hour (0–23) the digest fires |
+| Filter projects | *(empty)* | Comma-separated `+project` tags to track (empty = all) |
+| Show completed tasks | off | Show recently done tasks from `done.txt` |
+| Done task limit | 10 | Number of completed tasks to show (1–50) |
+
+## Requirements
+
+- [tuxedo](https://github.com/tuxedo-journal/tuxedo) CLI (`tuxedo`) installed and on `$PATH`
+- `$TODO_DIR/todo.txt` with `due:YYYY-MM-DD` or `due:YYYY-MM-DDTHH:MM` tags
+- Python 3 (for the scanner script)
+
+## Remove
+
+```sh
+omarchy plugin remove niziul.tuxedo
+```
+
+## License
+
+MIT
