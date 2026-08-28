@@ -69,6 +69,18 @@ function summaryLine(tasks) {
   return parts.join("\n")
 }
 
+// "2026-08-24T18:00" -> "Aug 24 18:00"; allDay -> "Aug 24"
+function shortDue(due, allDay) {
+  var s = String(due || "")
+  if (!s) return ""
+  var d = new Date(s)
+  if (isNaN(d.getTime())) return s
+  var month = MONTH_NAMES[d.getMonth()]
+  var day = d.getDate()
+  if (s.indexOf("T") === -1 || allDay === true) return month + " " + day
+  return month + " " + day + " " + s.substring(11, 16)
+}
+
 function filterList(value) {
   return String(value || "").split(",").map(function(p) {
     return p.trim().replace(/^\+/, "")
@@ -80,6 +92,7 @@ if (typeof module !== "undefined") {
     parseScan: parseScan,
     relativeDue: relativeDue,
     dueLabel: dueLabel,
+    shortDue: shortDue,
     shortLabel: shortLabel,
     summaryLine: summaryLine,
     filterList: filterList

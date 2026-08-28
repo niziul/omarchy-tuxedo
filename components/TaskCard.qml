@@ -66,8 +66,10 @@ BorderSurface {
       }
 
       Chip {
-        visible: String(card.modelData.created) !== ""
-        label: "created " + card.modelData.created
+        visible: String(card.modelData.due) !== "" || String(card.modelData.created) !== ""
+        label: card.hovered || card.selected
+          ? "created " + card.modelData.created
+          : Model.shortDue(card.modelData.due, card.modelData.allDay)
         fg: card.fg
         dim: card.dim
         fontFamily: card.fontFamily

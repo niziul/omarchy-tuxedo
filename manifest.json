@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "niziul.tuxedo",
   "name": "Tuxedo Tasks",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "author": "niziul",
   "license": "MIT",
   "description": "todo.txt due-task indicator with due-time notifications and a daily digest.",
