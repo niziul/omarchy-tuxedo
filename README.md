@@ -61,10 +61,26 @@ All settings are accessible from the settings panel (right-click or press `s` in
 - `$TODO_DIR/todo.txt` with `due:YYYY-MM-DD` or `due:YYYY-MM-DDTHH:MM` tags
 - Python 3 (for the scanner script)
 
-## Remove
+## Uninstall
+
+Remove the plugin from the shell:
 
 ```sh
 omarchy plugin remove niziul.tuxedo
+```
+
+This removes the plugin code but leaves its cache behind. Clean that up too:
+
+```sh
+rm -rf ~/.cache/tuxedo-plugin
+```
+
+`~/.cache/tuxedo-plugin/` holds the widget's persisted settings (`settings.json`) and notification/digest state (`notified.json`). Your tasks in `$TODO_DIR/todo.txt` and the archive in `done.txt` are your own data and are never touched — keep them.
+
+If a bar widget entry lingers after removal, rescan:
+
+```sh
+omarchy-shell shell rescanPlugins
 ```
 
 ## License
