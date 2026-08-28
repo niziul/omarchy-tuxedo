@@ -360,7 +360,7 @@ Panel {
   }
 
   function toggleHelp() {
-    var next = normalizedSettings(draftSettings)
+    var next = normalizedSettings(root.settingsMode ? draftSettings : settings)
     next.showHelp = !setting("showHelp", false)
     draftSettings = next
     root.settings = next
