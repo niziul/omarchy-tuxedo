@@ -15,6 +15,7 @@ Reads tasks from `$TODO_DIR/todo.txt` ([tuxedo](https://github.com/webstonehq/tu
 - Project filtering (`+tags`)
 - Keyboard-first navigation (jk/↑↓, enter to complete/restore, s for settings)
 - Middle-click opens a free-floating quickshell window
+- Global keybinding to toggle the task list from anywhere (`SUPER + SHIFT + T`)
 
 ## Install
 
@@ -27,6 +28,19 @@ omarchy plugin add https://github.com/niziul/omarchy-tuxedo.git --enable
 - **Left click** — open the task list popup
 - **Right click** — open settings
 - **Middle click** — open a free-floating window
+- **`SUPER + SHIFT + T`** — toggle the task list (global)
+
+The global shortcut toggles the free-floating window: it opens the task list, or
+closes whichever surface (window or popup) is currently open. Add it to
+`~/.config/hypr/bindings.lua` if you aren't using the default:
+
+```lua
+o.bind("SUPER + SHIFT + T", "Tuxedo tasks", "omarchy-shell niziul.tuxedo.window toggleTaskList")
+```
+
+Internally the binding calls the plugin's `toggleTaskList` IPC on the
+`niziul.tuxedo.window` target (`omarchy-shell niziul.tuxedo.window toggleTaskList`).
+
 
 ### Keyboard shortcuts (popup & window)
 

@@ -961,7 +961,17 @@ Panel {
 
     function toggle(): void { root.winOpen = !root.winOpen; if (root.winOpen) root.refresh() }
     function open(): void { if (!root.winOpen) { root.winOpen = true; root.refresh() } }
-    function close(): void { root.winOpen = false }
+    function close(): void { root.winOpen = false; if (root.opened) root.close() }
+
+    // Single-key "task list": if either surface is open, close it;
+    // otherwise open the free-floating window.
+    function toggleTaskList(): void {
+      if (root.winOpen) { root.winOpen = false; return }
+      if (root.opened) { root.close(); return }
+      root.showMain()
+      root.winOpen = true
+      root.refresh()
+    }
   }
 
   // Standalone quickshell window (middle-click on the bar widget).
