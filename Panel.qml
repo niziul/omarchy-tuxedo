@@ -204,9 +204,10 @@ Panel {
 
   function launchTuxedo(asFloat) {
     // asFloat=true uses the tuxedo-float class (pop-up rule); false opens a
-    // regular tiled window.
-    var cls = asFloat ? " --class tuxedo-float" : ""
-    root.bar.run('TODO_DIR=' + shTodoDir() + ' kitty' + cls + ' bash -lc "exec tuxedo"')
+    // regular tiled window. Runs in the omarchy default terminal.
+    var cls = asFloat ? " --class=tuxedo-float" : ""
+    root.bar.run('TODO_DIR=' + Util.shellQuote(shTodoDir())
+      + ' xdg-terminal-exec' + cls + " -e bash -lc 'exec tuxedo'")
   }
 
   // --- keyboard cursor ------------------------------------------------------
