@@ -6,6 +6,7 @@
 import QtQuick
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Rectangle {
@@ -14,8 +15,8 @@ Rectangle {
   property bool selected: false
   signal restoreRequested()
 
-  property color fg: Color.foreground
-  property color dim: Qt.alpha(Color.foreground, 0.62)
+  property color fg: Commons.Color.foreground
+  property color dim: Qt.alpha(Commons.Color.foreground, 0.62)
   property string fontFamily: Style.font.family
   property bool hovered: false
 
@@ -84,7 +85,7 @@ Rectangle {
     anchors.margins: Style.space(3)
     radius: Math.max(0, doneRow.radius - Style.space(2))
     color: "transparent"
-    border.color: Qt.alpha(Color.accent, 0.45)
+    border.color: Qt.alpha(Commons.Color.accent, 0.45)
     border.width: Math.max(1, Style.normalBorderWidth)
     opacity: doneRow.selected ? 1 : 0
     visible: opacity > 0

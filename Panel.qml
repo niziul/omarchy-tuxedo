@@ -18,6 +18,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 import "components"
@@ -54,7 +55,7 @@ Panel {
 
   // Follow the bar's foreground instead of theme tokens so cards read well
   // on translucent/translucent-tinted bars too.
-  readonly property color fg: root.bar ? root.bar.foreground : Color.foreground
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.62)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property color overdueColor: "#f87171"
@@ -749,7 +750,7 @@ Panel {
                   description: checked ? "Popup fires when a task's due time passes" : "No instant notifications"
                   checked: root.draftValue("notifyOnDue", true) === true
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onClicked: root.setDraftValue("notifyOnDue", !checked)
                 }
@@ -761,7 +762,7 @@ Panel {
                   description: checked ? ("One summary popup every day at " + root.draftValue("digestTimeHour", 9) + ":00") : "No daily summary"
                   checked: root.draftValue("digestEnabled", false) === true
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onClicked: root.setDraftValue("digestEnabled", !checked)
                 }
@@ -776,7 +777,7 @@ Panel {
                   stepSize: 1
                   fieldWidth: parent.width
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onModified: function(value) { root.setDraftValue("digestTimeHour", value) }
                 }
@@ -791,7 +792,7 @@ Panel {
                   stepSize: 30
                   fieldWidth: parent.width
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onModified: function(value) { root.setDraftValue("refreshIntervalSec", value) }
                 }
@@ -812,7 +813,7 @@ Panel {
                   description: checked ? "Icon visible even with nothing due" : "Icon hidden until something is due"
                   checked: root.draftValue("alwaysShow", true) === true
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onClicked: root.setDraftValue("alwaysShow", !checked)
                 }
@@ -824,7 +825,7 @@ Panel {
                   description: checked ? ("Recently done tasks listed under open ones (last " + root.draftValue("doneTaskLimit", 10) + ")") : "Only open tasks are listed"
                   checked: root.draftValue("showDoneTasks", false) === true
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onClicked: root.setDraftValue("showDoneTasks", !checked)
                 }
@@ -839,7 +840,7 @@ Panel {
                   stepSize: 5
                   fieldWidth: parent.width
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onModified: function(value) { root.setDraftValue("doneTaskLimit", value) }
                 }
@@ -857,7 +858,7 @@ Panel {
                   Layout.fillWidth: true
                   id: projectInput
                   foreground: root.fg
-                  accent: Color.accent
+                  accent: Commons.Color.accent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
                   text: String(root.draftValue("filterProjects", ""))
@@ -1035,7 +1036,7 @@ Panel {
         anchors.centerIn: parent
         width: Math.max(Style.space(420), Math.min(sw * 0.45, sw - Style.space(80)))
         height: Math.max(Style.space(380), Math.min(sh * 0.7, sh - Style.space(80)))
-        color: Color.popups.background
+        color: Commons.Color.popups.background
         radius: Style.cornerRadius
         padding: Style.space(14)
 

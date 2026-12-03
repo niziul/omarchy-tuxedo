@@ -4,6 +4,7 @@
 
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Rectangle {
@@ -12,13 +13,13 @@ Rectangle {
   property string label: ""
   // Accent hue for tinted chips (projects blue, contexts violet, priority
   // amber, due red/green). Untinted chips fall back to a neutral fill.
-  property color tint: Color.foreground
+  property color tint: Commons.Color.foreground
   property bool tinted: false
   property bool bold: false
 
   // Injected by the container card.
-  property color fg: Color.foreground
-  property color dim: Qt.alpha(Color.foreground, 0.62)
+  property color fg: Commons.Color.foreground
+  property color dim: Qt.alpha(Commons.Color.foreground, 0.62)
   property string fontFamily: Style.font.family
 
   radius: 4
