@@ -180,6 +180,18 @@ class QmlContractTests(unittest.TestCase):
         for name, src in self.components.items():
             self.assertIn("textFormat: Text.PlainText", src, name)
 
+    def test_tuxedo_launch_uses_app_id_and_single_quoting(self):
+        # xdg-terminal-exec silently discards unknown options such as --class,
+        # so the float window rule must be selected with --app-id instead.
+        self.assertIn("--app-id=tuxedo-float", self.panel)
+        self.assertNotIn("--class=", self.panel)
+        # shTodoDir returns a raw path and launchTuxedo shell-quotes it once.
+        # Pre-quoting inside shTodoDir would make TODO_DIR contain literal
+        # quote characters (and suppress $HOME expansion).
+        self.assertIn("Util.shellQuote(dir)", self.panel)
+        self.assertNotIn('return "\'" + envDir', self.panel)
+        self.assertNotIn("return '$HOME/Documents/todo'", self.panel)
+
     def test_no_capture_output(self):
         src = (ROOT / "scripts" / "todo_due.py").read_text(encoding="utf-8")
         self.assertNotIn("capture_output", src)

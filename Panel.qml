@@ -152,13 +152,15 @@ Panel {
 
   // --- actions --------------------------------------------------------------
   function shTodoDir() {
-    // Honor $TODO_DIR like the scanner does, but reject values that cannot go
-    // verbatim into a shell command (e.g. unexpanded "%h" placeholders from
-    // the session env); those fall back to tuxedo's default location.
+    // Honor $TODO_DIR like the scanner does, but reject values that cannot be
+    // used safely (e.g. unexpanded "%h" placeholders from the session env);
+    // those fall back to tuxedo's default location. Returns a RAW path: callers
+    // must shell-quote it exactly once, otherwise `$HOME`/spaces break.
     var envDir = Quickshell.env("TODO_DIR")
-    if (envDir && envDir.charAt(0) === "/" && envDir.indexOf("%") === -1 && envDir.indexOf("'") === -1)
-      return "'" + envDir + "'"
-    return '$HOME/Documents/todo'
+    if (envDir && envDir.charAt(0) === "/" && envDir.indexOf("%") === -1)
+      return envDir
+    var home = Quickshell.env("HOME")
+    return home ? home + "/Documents/todo" : ""
   }
 
   function completeTask(key) {
@@ -204,10 +206,14 @@ Panel {
   }
 
   function launchTuxedo(asFloat) {
-    // asFloat=true uses the tuxedo-float class (pop-up rule); false opens a
+    // asFloat=true sets the tuxedo-float app id (pop-up rule); false opens a
     // regular tiled window. Runs in the omarchy default terminal.
-    var cls = asFloat ? " --class=tuxedo-float" : ""
-    root.bar.run('TODO_DIR=' + Util.shellQuote(shTodoDir())
+    var dir = shTodoDir()
+    if (!dir) return
+    // xdg-terminal-exec only understands --app-id; unknown options such as
+    // --class are silently discarded, so the float rule would never match.
+    var cls = asFloat ? " --app-id=tuxedo-float" : ""
+    root.bar.run('TODO_DIR=' + Util.shellQuote(dir)
       + ' xdg-terminal-exec' + cls + " -e bash -lc 'exec tuxedo'")
   }
 
