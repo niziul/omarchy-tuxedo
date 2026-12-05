@@ -10,9 +10,10 @@ Usage:
   todo_due.py read-file --path PATH
   todo_due.py write-file --path PATH --json JSON
 
-Reads $TODO_DIR/todo.txt (fallback ~/Documents/todo), finds open tasks whose
-due: tag is today or overdue. Also lists recent completed tasks from the
-sibling done.txt (--done-limit caps how many, 0 disables). With --state-file
+Reads the todo.txt that tuxedo resolves ($TODO_FILE, then $TODO_DIR/todo.txt,
+then ~/Documents/todo/todo.txt), finds open tasks whose due: tag is today or
+overdue. Also lists recent completed tasks from the sibling done.txt (or
+$DONE_FILE; --done-limit caps how many, 0 disables). With --state-file
 it also tracks which tasks already triggered a notification so shell restarts
 don't re-spam, and returns only genuinely fresh dues in "notify". Prints JSON
 to stdout.
@@ -49,6 +50,9 @@ STATE_LIMIT = 600
 MAX_FILE_LINES = 5000
 MAX_LINE_BYTES = 8192
 MAX_TASKS = 500
+# Per-task tag cap. A single valid line can hold thousands of +projects and
+# @contexts; without a cap the QML side would build an item per tag per task.
+MAX_TAGS_PER_TASK = 8
 MAX_TODO_BYTES = 8 * 1024 * 1024
 MAX_STATE_BYTES = 1_048_576
 MAX_SETTINGS_BYTES = 65536
@@ -109,6 +113,23 @@ def iter_bounded_lines(data: bytes, max_line_bytes: int = MAX_LINE_BYTES,
         if len(raw) > max_line_bytes:
             continue
         yield n, raw.decode("utf-8", errors="replace")
+
+
+def iter_line_spans(data: bytes):
+    """Yield (line_no, start, end, raw) for every line, with no line cap.
+
+    Used by destructive rewrites (restore) so that lines past MAX_FILE_LINES
+    are never silently dropped. Callers must already have bounded ``data``.
+    """
+    start = 0
+    length = len(data)
+    n = 0
+    while start < length:
+        nl = data.find(b"\n", start)
+        end = length if nl == -1 else nl + 1
+        n += 1
+        yield n, start, end, data[start:end]
+        start = end
 
 
 def write_regular_file_atomic(path, data: bytes) -> None:
@@ -252,15 +273,30 @@ def _is_regular_nonsymlink(path: Path) -> bool:
 
 
 def todo_file() -> Path:
+    """Resolve todo.txt the same way `tuxedo` does (todo.sh-compatible).
+
+    `$TODO_FILE` wins verbatim, then `$TODO_DIR/todo.txt`, then the plugin's
+    default `~/Documents/todo/todo.txt`. Honoring TODO_FILE here is essential:
+    otherwise scan reads one list while `tuxedo do` edits another.
+    """
+    env_file = os.environ.get("TODO_FILE")
+    if env_file:
+        return Path(env_file)
     env_dir = os.environ.get("TODO_DIR")
-    candidates = [
-        Path(env_dir) / "todo.txt" if env_dir else None,
-        Path.home() / "Documents" / "todo" / "todo.txt",
-    ]
-    for c in candidates:
-        if c and _is_regular_nonsymlink(c):
-            return c
-    raise SystemExit("no todo.txt found (set TODO_DIR)")
+    if env_dir:
+        return Path(env_dir) / "todo.txt"
+    fallback = Path.home() / "Documents" / "todo" / "todo.txt"
+    if _is_regular_nonsymlink(fallback):
+        return fallback
+    raise SystemExit("no todo.txt found (set TODO_DIR or TODO_FILE)")
+
+
+def done_file(todo_path: Path) -> Path:
+    """Resolve done.txt the way `tuxedo` does: `$DONE_FILE`, else sibling."""
+    env_file = os.environ.get("DONE_FILE")
+    if env_file:
+        return Path(env_file)
+    return todo_path.parent / "done.txt"
 
 
 def parse_due(date_s: str, time_s: str | None) -> datetime | None:
@@ -328,8 +364,8 @@ def scan_done(done_path: Path, filters: set, limit: int) -> list:
             "key": hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16],
             "completed": completed,
             "text": clean_text(rest),
-            "projects": projects,
-            "contexts": CONTEXT_RE.findall(rest),
+            "projects": projects[:MAX_TAGS_PER_TASK],
+            "contexts": CONTEXT_RE.findall(rest)[:MAX_TAGS_PER_TASK],
             "priority": pri_m.group(1) if pri_m else "",
         })
         if len(tasks) >= MAX_TASKS:
@@ -393,8 +429,8 @@ def cmd_scan(args) -> None:
             "allDay": m.group(2) is None,
             "overdue": due < now,
             "today": due.date() == now.date(),
-            "projects": projects,
-            "contexts": CONTEXT_RE.findall(stripped),
+            "projects": projects[:MAX_TAGS_PER_TASK],
+            "contexts": CONTEXT_RE.findall(stripped)[:MAX_TAGS_PER_TASK],
             "priority": pri_m.group(1) if pri_m else "",
             "created": cre_m.group(1) if cre_m else "",
         }
@@ -417,7 +453,7 @@ def cmd_scan(args) -> None:
         "overdueCount": sum(1 for t in tasks if t["overdue"]),
         "todayCount": sum(1 for t in tasks if t["today"]),
         "notify": notify,
-        "doneTasks": scan_done(tf.parent / "done.txt", filters, args.done_limit),
+        "doneTasks": scan_done(done_file(tf), filters, args.done_limit),
         "digestFired": state.get("digest", {}).get(now.strftime("%Y-%m-%d")) is True,
     })
 
@@ -443,7 +479,11 @@ def cmd_complete(args: argparse.Namespace) -> None:
         return
 
     env = dict(os.environ)
+    # Pin every path tuxedo resolves so it edits exactly the file we scanned,
+    # even when TODO_FILE/DONE_FILE are inherited from the session.
+    env["TODO_FILE"] = str(tf)
     env["TODO_DIR"] = str(tf.parent)
+    env["DONE_FILE"] = str(done_file(tf))
     try:
         rc, _out, exceeded = run_capped(["tuxedo", "do", str(target)], env=env)
     except subprocess.TimeoutExpired:
@@ -463,7 +503,7 @@ def cmd_complete(args: argparse.Namespace) -> None:
 
 def cmd_restore(args: argparse.Namespace) -> None:
     tf = todo_file()
-    df = tf.parent / "done.txt"
+    df = done_file(tf)
     if not _is_regular_nonsymlink(df):
         emit_json({"ok": False, "error": "no done.txt found"})
         return
@@ -474,10 +514,12 @@ def cmd_restore(args: argparse.Namespace) -> None:
         emit_json({"ok": False, "error": "done.txt unreadable"})
         return
 
-    lines = split_lines(data)
     target_idx = None
+    target_start = target_end = None
     restored_line = ""
-    for n, raw_b in enumerate(lines, 1):
+    # Iterate ALL lines (bounded by bytes) so a later rewrite never drops rows
+    # past MAX_FILE_LINES; splice the matched byte range instead of rebuilding.
+    for n, start, end, raw_b in iter_line_spans(data):
         if len(raw_b) > MAX_LINE_BYTES:
             continue
         stripped = raw_b.decode("utf-8", errors="replace").strip()
@@ -486,6 +528,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
             continue
         if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
             target_idx = n
+            target_start, target_end = start, end
             restored_line = (m.group(2) or "").strip()
             break
 
@@ -502,9 +545,9 @@ def cmd_restore(args: argparse.Namespace) -> None:
         emit_json({"ok": False, "error": "todo.txt not writable"})
         return
 
-    remaining = [line for i, line in enumerate(lines, 1) if i != target_idx]
+    remaining = data[:target_start] + data[target_end:]
     try:
-        write_regular_file_atomic(df, b"".join(remaining))
+        write_regular_file_atomic(df, remaining)
     except OSError:
         emit_json({"ok": False, "error": "done.txt not writable"})
         return

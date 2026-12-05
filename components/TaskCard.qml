@@ -19,6 +19,25 @@ BorderSurface {
   // computed once; allDay tasks show no time even when due at 23:59 sharp
   readonly property var dueInfo: Model.relativeDue(modelData.due, modelData.allDay)
 
+  // Cap tag chips per card. A single task line can carry thousands of
+  // +projects/@contexts; one QML item per tag would stall the shared shell.
+  readonly property int maxTagChips: 6
+  readonly property var visibleTags: {
+    var out = []
+    var p = (card.modelData && card.modelData.projects) || []
+    var c = (card.modelData && card.modelData.contexts) || []
+    for (var i = 0; i < p.length && out.length < card.maxTagChips; i++)
+      out.push({ label: "+" + p[i], tint: "#93c5fd" })
+    for (var j = 0; j < c.length && out.length < card.maxTagChips; j++)
+      out.push({ label: "@" + c[j], tint: "#c4b5fd" })
+    return out
+  }
+  readonly property int hiddenTagCount: {
+    var p = (card.modelData && card.modelData.projects) || []
+    var c = (card.modelData && card.modelData.contexts) || []
+    return Math.max(0, p.length + c.length - card.maxTagChips)
+  }
+
   // Injected by the container so cards follow the bar's foreground.
   property color fg: Commons.Color.foreground
   property color dim: Qt.alpha(Commons.Color.foreground, 0.62)
@@ -113,12 +132,12 @@ BorderSurface {
         }
 
         Repeater {
-          model: card.modelData.projects
+          model: card.visibleTags
 
           delegate: Chip {
-            required property string modelData
-            label: "+" + modelData
-            tint: "#93c5fd"
+            required property var modelData
+            label: modelData.label
+            tint: modelData.tint
             tinted: true
             fg: card.fg
             dim: card.dim
@@ -126,18 +145,14 @@ BorderSurface {
           }
         }
 
-        Repeater {
-          model: card.modelData.contexts
-
-          delegate: Chip {
-            required property string modelData
-            label: "@" + modelData
-            tint: "#c4b5fd"
-            tinted: true
-            fg: card.fg
-            dim: card.dim
-            fontFamily: card.fontFamily
-          }
+        Chip {
+          visible: card.hiddenTagCount > 0
+          label: "+" + card.hiddenTagCount
+          tint: card.dim
+          tinted: true
+          fg: card.fg
+          dim: card.dim
+          fontFamily: card.fontFamily
         }
       }
 

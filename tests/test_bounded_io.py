@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import errno
+import hashlib
 import json
 import os
 import signal
@@ -192,6 +193,13 @@ class QmlContractTests(unittest.TestCase):
         self.assertNotIn('return "\'" + envDir', self.panel)
         self.assertNotIn("return '$HOME/Documents/todo'", self.panel)
 
+    def test_taskcard_caps_tag_chips(self):
+        # A line can hold thousands of tags; never build one QML item per tag.
+        src = self.components["TaskCard.qml"]
+        self.assertIn("maxTagChips", src)
+        self.assertNotIn("model: card.modelData.projects", src)
+        self.assertNotIn("model: card.modelData.contexts", src)
+
     def test_no_capture_output(self):
         src = (ROOT / "scripts" / "todo_due.py").read_text(encoding="utf-8")
         self.assertNotIn("capture_output", src)
@@ -209,14 +217,17 @@ class ScanIntegrationTests(unittest.TestCase):
         self.todo = self.dir / "todo.txt"
         today = __import__("datetime").date.today().isoformat()
         self.todo.write_text(f"(A) {today} buy milk +home due:{today}\n", encoding="utf-8")
-        self.old_todo_dir = os.environ.get("TODO_DIR")
+        self.old_env = {k: os.environ.get(k) for k in ("TODO_DIR", "TODO_FILE", "DONE_FILE")}
+        for k in self.old_env:
+            os.environ.pop(k, None)
         os.environ["TODO_DIR"] = str(self.dir)
 
     def tearDown(self):
-        if self.old_todo_dir is None:
-            os.environ.pop("TODO_DIR", None)
-        else:
-            os.environ["TODO_DIR"] = self.old_todo_dir
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp.cleanup()
 
     def test_scan_reads_due_task(self):
@@ -237,6 +248,199 @@ class ScanIntegrationTests(unittest.TestCase):
         self.assertEqual(len(data["tasks"]), 1)
         self.assertEqual(data["tasks"][0]["text"], "buy milk +home")
         self.assertNotIn("raw", data["tasks"][0])
+
+
+class EnvIsolation:
+    """Save/clear/restore the todo.txt path env vars around each test."""
+
+    KEYS = ("TODO_DIR", "TODO_FILE", "DONE_FILE")
+
+    def _isolate_env(self):
+        self.old_env = {k: os.environ.get(k) for k in self.KEYS}
+        for k in self.KEYS:
+            os.environ.pop(k, None)
+
+    def _restore_env(self):
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def capture_json(fn, arg):
+    captured = BytesIOSafe()
+    old = sys.stdout
+    sys.stdout = captured
+    try:
+        fn(arg)
+    finally:
+        sys.stdout = old
+    return json.loads(captured.buffer.getvalue().decode())
+
+
+def run_scan(**overrides):
+    class A:
+        projects = ""
+        state_file = ""
+        notify_window_hours = 24
+        done_limit = 0
+    for k, v in overrides.items():
+        setattr(A, k, v)
+    return capture_json(todo_due.cmd_scan, A())
+
+
+class FileResolutionTests(EnvIsolation, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._isolate_env()
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def test_scan_prefers_todo_file_over_dir(self):
+        d1, d2 = self.root / "d1", self.root / "d2"
+        d1.mkdir()
+        d2.mkdir()
+        today = __import__("datetime").date.today().isoformat()
+        (d1 / "todo.txt").write_text(f"task from dir due:{today}\n", encoding="utf-8")
+        todo = d2 / "todo.txt"
+        todo.write_text(f"task from file due:{today}\n", encoding="utf-8")
+        os.environ["TODO_DIR"] = str(d1)
+        os.environ["TODO_FILE"] = str(todo)
+        data = run_scan()
+        self.assertEqual(data["file"], str(todo))
+        self.assertEqual([t["text"] for t in data["tasks"]], ["task from file"])
+
+    def test_scan_done_honors_done_file(self):
+        d = self.root / "d"
+        d.mkdir()
+        today = __import__("datetime").date.today().isoformat()
+        (d / "todo.txt").write_text(f"task due:{today}\n", encoding="utf-8")
+        done = self.root / "archive" / "done.txt"
+        done.parent.mkdir()
+        done.write_text("x 2026-08-26 old task\n", encoding="utf-8")
+        os.environ["TODO_DIR"] = str(d)
+        os.environ["DONE_FILE"] = str(done)
+        data = run_scan(done_limit=5)
+        self.assertEqual([t["text"] for t in data["doneTasks"]], ["old task"])
+
+    def test_complete_pins_all_resolved_paths(self):
+        d = self.root / "d"
+        d.mkdir()
+        today = __import__("datetime").date.today().isoformat()
+        line = f"buy milk due:{today}"
+        todo = d / "todo.txt"
+        todo.write_text(line + "\n", encoding="utf-8")
+        done = self.root / "elsewhere" / "done.txt"
+        os.environ["TODO_DIR"] = str(d)
+        os.environ["TODO_FILE"] = str(todo)
+        os.environ["DONE_FILE"] = str(done)
+
+        calls = []
+        orig = todo_due.run_capped
+
+        def fake(argv, **kw):
+            calls.append(dict(kw.get("env") or {}))
+            return (0, b"", False)
+
+        todo_due.run_capped = fake
+        try:
+            class A:
+                hash = hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
+            out = capture_json(todo_due.cmd_complete, A())
+        finally:
+            todo_due.run_capped = orig
+
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(calls), 2)  # do + archive
+        for env in calls:
+            self.assertEqual(env["TODO_FILE"], str(todo))
+            self.assertEqual(env["DONE_FILE"], str(done))
+
+
+class RestoreTests(EnvIsolation, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self._isolate_env()
+        os.environ["TODO_DIR"] = str(self.dir)
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def _restore(self, target_line):
+        h = hashlib.sha256(target_line.encode("utf-8")).hexdigest()[:16]
+
+        class A:
+            hash = h
+
+        return capture_json(todo_due.cmd_restore, A())
+
+    def test_restore_keeps_rows_beyond_scan_cap(self):
+        target = "x 2026-08-26 buy milk +home"
+        rows = [target] + [
+            f"x 2026-08-26 archived {i}" for i in range(todo_due.MAX_FILE_LINES + 50)
+        ]
+        (self.dir / "done.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        (self.dir / "todo.txt").write_text("", encoding="utf-8")
+
+        out = self._restore(target)
+        self.assertTrue(out["ok"], out)
+
+        remaining = (self.dir / "done.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(remaining), len(rows) - 1)
+        self.assertEqual(remaining[-1], f"x 2026-08-26 archived {todo_due.MAX_FILE_LINES + 49}")
+        self.assertEqual(
+            (self.dir / "todo.txt").read_text(encoding="utf-8").strip(), "buy milk +home"
+        )
+
+    def test_restore_finds_target_beyond_scan_cap(self):
+        rows = [
+            f"x 2026-08-26 archived {i}" for i in range(todo_due.MAX_FILE_LINES + 10)
+        ]
+        target = "x 2026-08-26 deep task"
+        rows.append(target)
+        (self.dir / "done.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        (self.dir / "todo.txt").write_text("", encoding="utf-8")
+
+        out = self._restore(target)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(
+            (self.dir / "todo.txt").read_text(encoding="utf-8").strip(), "deep task"
+        )
+
+
+class TagCapTests(EnvIsolation, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self._isolate_env()
+        os.environ["TODO_DIR"] = str(self.dir)
+        today = __import__("datetime").date.today().isoformat()
+        projects = " ".join(f"+p{i}" for i in range(50))
+        contexts = " ".join(f"@c{i}" for i in range(50))
+        (self.dir / "todo.txt").write_text(
+            f"big task {projects} {contexts} due:{today}\n", encoding="utf-8"
+        )
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def test_scan_caps_tags_per_task(self):
+        task = run_scan()["tasks"][0]
+        self.assertEqual(len(task["projects"]), todo_due.MAX_TAGS_PER_TASK)
+        self.assertEqual(len(task["contexts"]), todo_due.MAX_TAGS_PER_TASK)
+
+    def test_filter_matches_tag_beyond_output_cap(self):
+        # The filter is applied to the full tag list, then output is capped.
+        data = run_scan(projects="p49")
+        self.assertEqual(len(data["tasks"]), 1)
+        self.assertNotIn("p49", data["tasks"][0]["projects"])
 
 
 if __name__ == "__main__":

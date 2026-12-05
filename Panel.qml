@@ -1,6 +1,8 @@
 // Tuxedo Tasks — todo.txt due-task widget for the omarchy bar.
 //
-// A scanner script (`scripts/todo_due.py`, pure python) reads $TODO_DIR/todo.txt
+// A scanner script (`scripts/todo_due.py`, pure python) reads the todo.txt that
+// tuxedo resolves ($TODO_FILE, then $TODO_DIR/todo.txt, then
+// ~/Documents/todo/todo.txt)
 // and emits due/overdue tasks with projects, contexts, priority and created
 // dates. This file is the orchestrator: it owns state, runs the scanner,
 // fires notifications, hosts the bar pop-up (KeyboardPanel) with a task list
