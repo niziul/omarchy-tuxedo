@@ -19,7 +19,8 @@ don't re-spam, and returns only genuinely fresh dues in "notify". Prints JSON
 to stdout.
 
 `complete` closes the scan-to-click race: it re-reads todo.txt, resolves the
-content hash emitted by `scan` to the task's CURRENT line number, then runs
+content hash emitted by `scan` to the task's CURRENT parser index (tuxedo
+numbers parsed tasks, so blank lines are skipped), then runs
 `tuxedo do N && tuxedo archive` itself. `restore` is its mirror: it resolves
 a done-task hash against a fresh read of done.txt and moves the line back to
 todo.txt (dropping the "x <completed-date>" prefix).
@@ -132,7 +133,39 @@ def iter_line_spans(data: bytes):
         start = end
 
 
-def write_regular_file_atomic(path, data: bytes) -> None:
+def tuxedo_task_position(data: bytes, target_hash: str):
+    """Map a line content hash to `(parsed_index, physical_line)`.
+
+    `tuxedo do N` addresses the Nth entry of `todo::parse_file`, which drops
+    whitespace-only lines (but keeps done rows and any other non-empty line).
+    So the physical line number is NOT a valid task number when blank lines
+    exist. Count every non-empty line to reproduce tuxedo's 1-based index.
+    """
+    index = 0
+    for physical, _start, _end, raw_b in iter_line_spans(data):
+        # Decide emptiness on decoded text: tuxedo trims Unicode whitespace
+        # (str::trim), so a line holding only e.g. U+00A0 is NOT a task. Using
+        # bytes.strip() here would count it and shift every later index.
+        stripped = raw_b.decode("utf-8", errors="replace").strip()
+        if not stripped:
+            continue
+        index += 1
+        if len(raw_b) > MAX_LINE_BYTES:
+            continue
+        if stripped.startswith("x "):
+            continue
+        if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == target_hash:
+            return index, physical
+    return None, None
+
+
+def write_regular_file_atomic(path, data: bytes, expected: bytes | None = None) -> None:
+    """Atomically replace `path` with `data`.
+
+    When `expected` is given, re-read the destination just before the rename and
+    abort with EAGAIN if it no longer matches, so a concurrent edit is never
+    silently overwritten (compare-and-swap).
+    """
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".tmp")
@@ -156,6 +189,19 @@ def write_regular_file_atomic(path, data: bytes) -> None:
                 raise OSError(errno.ELOOP, "refusing non-regular destination", os.fspath(dest))
         except FileNotFoundError:
             pass
+        if expected is not None:
+            try:
+                current = read_bounded_regular_file(dest, len(expected) + 1)
+            except FileNotFoundError:
+                current = None
+            except OSError as exc:
+                # A larger file also means "changed" rather than a hard error.
+                if exc.errno == errno.EFBIG:
+                    current = None
+                else:
+                    raise
+            if current != expected:
+                raise OSError(errno.EAGAIN, "destination changed on disk", os.fspath(dest))
         os.replace(tmp, dest)
     finally:
         os.close(fd)
@@ -165,17 +211,58 @@ def write_regular_file_atomic(path, data: bytes) -> None:
             pass
 
 
-def append_regular_file(path, text: str) -> None:
-    fd = os.open(os.fspath(path), _open_flags(os.O_WRONLY | os.O_APPEND))
+def append_regular_file(path, text: str) -> bytes:
+    """Append `text` to `path`, always keeping a line boundary.
+
+    If the file is non-empty and does not end in a newline, a ``\\n`` separator
+    is inserted first, so an append never merges into the previous line. Returns
+    the exact bytes written, which the caller uses to roll back on failure.
+    """
+    fd = os.open(os.fspath(path),
+                 _open_flags(os.O_RDWR | os.O_APPEND | os.O_CREAT), 0o600)
     try:
         st = os.fstat(fd)
         if not statmod.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
-        data = text.encode("utf-8")
+        separator = ""
+        if st.st_size:
+            os.lseek(fd, st.st_size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                separator = "\n"
+        data = (separator + text).encode("utf-8")
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
             view = view[written:]
+        return data
+    finally:
+        os.close(fd)
+
+
+def remove_appended_suffix(path, suffix: bytes) -> bool:
+    """Undo an append by truncating `suffix` off the tail of `path`.
+
+    Only truncates when the file still ends with exactly `suffix`, so a
+    concurrent writer that appended after us is never clobbered.
+    """
+    if not suffix:
+        return False
+    try:
+        fd = os.open(os.fspath(path), _open_flags(os.O_RDWR))
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not statmod.S_ISREG(st.st_mode) or st.st_size < len(suffix):
+            return False
+        os.lseek(fd, st.st_size - len(suffix), os.SEEK_SET)
+        if os.read(fd, len(suffix)) != suffix:
+            return False
+        os.ftruncate(fd, st.st_size - len(suffix))
+        os.fsync(fd)
+        return True
+    except OSError:
+        return False
     finally:
         os.close(fd)
 
@@ -460,21 +547,17 @@ def cmd_scan(args) -> None:
 
 def cmd_complete(args: argparse.Namespace) -> None:
     tf = todo_file()
-    target = None
     try:
         data = read_bounded_regular_file(tf, MAX_TODO_BYTES)
     except OSError:
         emit_json({"ok": False, "error": "todo.txt unreadable"})
         return
-    for n, raw in iter_bounded_lines(data):
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("x "):
-            continue
-        if hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:16] == args.hash:
-            target = n
-            break
 
-    if target is None:
+    # tuxedo indexes parsed tasks, not physical lines (blank lines are
+    # skipped), so resolve the hash to tuxedo's 1-based task number.
+    task_index, physical = tuxedo_task_position(data, args.hash)
+
+    if task_index is None:
         emit_json({"ok": False, "error": "task not found (file changed since scan?)"})
         return
 
@@ -485,7 +568,7 @@ def cmd_complete(args: argparse.Namespace) -> None:
     env["TODO_DIR"] = str(tf.parent)
     env["DONE_FILE"] = str(done_file(tf))
     try:
-        rc, _out, exceeded = run_capped(["tuxedo", "do", str(target)], env=env)
+        rc, _out, exceeded = run_capped(["tuxedo", "do", str(task_index)], env=env)
     except subprocess.TimeoutExpired:
         emit_json({"ok": False, "error": "tuxedo do timed out"})
         return
@@ -498,7 +581,7 @@ def cmd_complete(args: argparse.Namespace) -> None:
             emit_json({"ok": False, "error": "tuxedo archive timed out"})
             return
         archived = arc_rc == 0 and not arc_ex
-    emit_json({"ok": ok, "line": target, "archived": archived})
+    emit_json({"ok": ok, "line": physical, "task": task_index, "archived": archived})
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
@@ -540,16 +623,23 @@ def cmd_restore(args: argparse.Namespace) -> None:
         return
 
     try:
-        append_regular_file(tf, restored_line + "\n")
+        appended = append_regular_file(tf, restored_line + "\n")
     except OSError:
         emit_json({"ok": False, "error": "todo.txt not writable"})
         return
 
     remaining = data[:target_start] + data[target_end:]
     try:
-        write_regular_file_atomic(df, remaining)
-    except OSError:
-        emit_json({"ok": False, "error": "done.txt not writable"})
+        # Compare-and-swap: abort if done.txt changed after our read so a
+        # concurrent archive edit is never silently overwritten.
+        write_regular_file_atomic(df, remaining, expected=data)
+    except OSError as exc:
+        rolled_back = remove_appended_suffix(tf, appended)
+        if exc.errno == errno.EAGAIN:
+            msg = "done.txt changed on disk; restore cancelled"
+        else:
+            msg = "done.txt not writable"
+        emit_json({"ok": False, "error": msg, "rolledBack": rolled_back})
         return
 
     emit_json({"ok": True, "line": target_idx})

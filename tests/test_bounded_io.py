@@ -443,5 +443,228 @@ class TagCapTests(EnvIsolation, unittest.TestCase):
         self.assertNotIn("p49", data["tasks"][0]["projects"])
 
 
+class TuxedoIndexTests(unittest.TestCase):
+    """tuxedo `do N` indexes parsed tasks, so blank lines must be skipped."""
+
+    def _hash(self, text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+    def test_blank_lines_are_skipped(self):
+        data = b"a\n\nb\n"
+        self.assertEqual(
+            todo_due.tuxedo_task_position(data, self._hash("b")), (2, 3)
+        )
+
+    def test_done_and_overlong_rows_still_count(self):
+        over = b"x" * (todo_due.MAX_LINE_BYTES + 1)
+        data = b"a\n" + over + b"\nx 2026-01-01 done\nb\n"
+        # index: a=1, overlong=2, done=3, b=4 ; physical b is line 4
+        self.assertEqual(
+            todo_due.tuxedo_task_position(data, self._hash("b")), (4, 4)
+        )
+
+    def test_crlf_and_leading_spaces(self):
+        data = b"  a  \r\n\r\nb\r\n"
+        self.assertEqual(
+            todo_due.tuxedo_task_position(data, self._hash("b")), (2, 3)
+        )
+
+    def test_done_rows_are_not_completable(self):
+        data = b"x 2026-01-01 done\n"
+        self.assertEqual(
+            todo_due.tuxedo_task_position(data, self._hash("x 2026-01-01 done")),
+            (None, None),
+        )
+
+    def test_unicode_whitespace_only_line_is_not_a_task(self):
+        # tuxedo trims Unicode whitespace, so U+00A0 alone is not a task and
+        # must not shift the index (would make `tuxedo do N` hit the wrong row).
+        data = "a\n\u00a0\nb\n".encode("utf-8")
+        self.assertEqual(
+            todo_due.tuxedo_task_position(data, self._hash("b")), (2, 3)
+        )
+
+    def test_missing_hash(self):
+        self.assertEqual(todo_due.tuxedo_task_position(b"a\nb\n", "0" * 16), (None, None))
+
+
+class CompleteIndexTests(EnvIsolation, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self._isolate_env()
+        os.environ["TODO_DIR"] = str(self.dir)
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def test_complete_passes_parsed_index_not_physical_line(self):
+        today = __import__("datetime").date.today().isoformat()
+        target = f"target B due:{today}"
+        (self.dir / "todo.txt").write_text(
+            f"task A due:{today}\n\n{target}\n", encoding="utf-8"
+        )
+        calls = []
+        orig = todo_due.run_capped
+
+        def fake(argv, **kw):
+            calls.append(list(argv))
+            return (0, b"", False)
+
+        todo_due.run_capped = fake
+        try:
+            class A:
+                hash = hashlib.sha256(target.encode("utf-8")).hexdigest()[:16]
+            out = capture_json(todo_due.cmd_complete, A())
+        finally:
+            todo_due.run_capped = orig
+
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["line"], 3)   # physical line
+        self.assertEqual(out["task"], 2)   # tuxedo parsed index
+        self.assertEqual(calls[0], ["tuxedo", "do", "2"])
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_cas_accepts_unchanged_destination(self):
+        p = self.dir / "f.txt"
+        p.write_bytes(b"old")
+        todo_due.write_regular_file_atomic(p, b"new", expected=b"old")
+        self.assertEqual(p.read_bytes(), b"new")
+
+    def test_cas_rejects_changed_destination(self):
+        p = self.dir / "f.txt"
+        p.write_bytes(b"changed elsewhere")
+        with self.assertRaises(OSError) as ctx:
+            todo_due.write_regular_file_atomic(p, b"new", expected=b"old")
+        self.assertEqual(ctx.exception.errno, errno.EAGAIN)
+        self.assertEqual(p.read_bytes(), b"changed elsewhere")
+
+    def test_remove_suffix_only_when_tail(self):
+        p = self.dir / "f.txt"
+        p.write_bytes(b"base\nours\nother\n")
+        self.assertFalse(todo_due.remove_appended_suffix(p, b"ours\n"))
+        self.assertEqual(p.read_bytes(), b"base\nours\nother\n")
+
+        p.write_bytes(b"base\nours\n")
+        self.assertTrue(todo_due.remove_appended_suffix(p, b"ours\n"))
+        self.assertEqual(p.read_bytes(), b"base\n")
+
+
+class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.todo = self.dir / "todo.txt"
+        self.done = self.dir / "done.txt"
+        self._isolate_env()
+        os.environ["TODO_DIR"] = str(self.dir)
+        self.line = "x 2026-12-05 restore me +home"
+        self.hash = hashlib.sha256(self.line.encode("utf-8")).hexdigest()[:16]
+        self.done.write_text(self.line + "\n", encoding="utf-8")
+        self.todo.write_text("", encoding="utf-8")
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def _restore(self):
+        class A:
+            hash = self.hash
+
+        return capture_json(todo_due.cmd_restore, A())
+
+    def test_failed_archive_write_rolls_back_todo(self):
+        def boom(path, data, expected=None):
+            raise OSError(errno.EIO, "injected failure")
+
+        orig = todo_due.write_regular_file_atomic
+        todo_due.write_regular_file_atomic = boom
+        try:
+            out = self._restore()
+        finally:
+            todo_due.write_regular_file_atomic = orig
+
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["rolledBack"])
+        self.assertEqual(self.todo.read_text(encoding="utf-8"), "")
+        self.assertEqual(
+            self.done.read_text(encoding="utf-8"), self.line + "\n"
+        )
+
+    def test_concurrent_archive_edit_is_preserved(self):
+        extra = "x 2026-12-05 concurrent +other\n"
+        orig_append = todo_due.append_regular_file
+
+        def append_then_edit(path, text):
+            written = orig_append(path, text)
+            with open(self.done, "a", encoding="utf-8") as fh:
+                fh.write(extra)
+            return written
+
+        todo_due.append_regular_file = append_then_edit
+        try:
+            out = self._restore()
+        finally:
+            todo_due.append_regular_file = orig_append
+
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["rolledBack"])
+        self.assertEqual(self.todo.read_text(encoding="utf-8"), "")
+        content = self.done.read_text(encoding="utf-8")
+        self.assertIn(self.line, content)          # original row untouched
+        self.assertIn("concurrent", content)       # concurrent edit kept
+
+    def test_restore_last_line_without_trailing_newline(self):
+        self.done.write_text(self.line, encoding="utf-8")
+        out = self._restore()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(
+            self.todo.read_text(encoding="utf-8").strip(), "restore me +home"
+        )
+        self.assertEqual(self.done.read_text(encoding="utf-8"), "")
+
+    def test_restore_does_not_glue_onto_unterminated_todo(self):
+        # todo.txt without a trailing newline must gain a separator, not merge.
+        self.todo.write_text("existing task", encoding="utf-8")
+        out = self._restore()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(
+            self.todo.read_text(encoding="utf-8"),
+            "existing task\nrestore me +home\n",
+        )
+
+
+class AppendLineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_adds_separator_only_when_needed(self):
+        p = self.dir / "t.txt"
+        p.write_bytes(b"a\n")
+        self.assertEqual(todo_due.append_regular_file(p, "b\n"), b"b\n")
+        self.assertEqual(p.read_bytes(), b"a\nb\n")
+
+        self.assertEqual(todo_due.append_regular_file(p, "c\n"), b"c\n")
+        self.assertEqual(p.read_bytes(), b"a\nb\nc\n")
+
+    def test_empty_file_needs_no_separator(self):
+        p = self.dir / "t.txt"
+        self.assertEqual(todo_due.append_regular_file(p, "a\n"), b"a\n")
+        self.assertEqual(p.read_bytes(), b"a\n")
+
+
 if __name__ == "__main__":
     unittest.main()
