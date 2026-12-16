@@ -30,6 +30,20 @@ Panel {
 
   moduleName: "niziul.tuxedo"
   ipcTarget: "niziul.tuxedo"
+  readonly property string pluginVersion: "1.4.0"
+  readonly property string fgHex: {
+    var c = root.fg
+    function h(v) { var s = Math.max(0, Math.min(255, Math.round(v * 255))).toString(16); return s.length < 2 ? "0" + s : s }
+    return "#" + h(c.r) + h(c.g) + h(c.b)
+  }
+  readonly property string logoSvgData: "data:image/svg+xml;utf8," + encodeURIComponent(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 5' width='128' height='46' shape-rendering='crispEdges'><g fill='" + fgHex + "'>"
+    + "<rect x='0' y='0' width='2' height='1'/><rect x='12' y='0' width='2' height='1'/>"
+    + "<rect x='0' y='1' width='4' height='1'/><rect x='6' y='1' width='2' height='1'/><rect x='10' y='1' width='4' height='1'/>"
+    + "<rect x='0' y='2' width='14' height='1'/>"
+    + "<rect x='0' y='3' width='4' height='1'/><rect x='6' y='3' width='2' height='1'/><rect x='10' y='3' width='4' height='1'/>"
+    + "<rect x='0' y='4' width='2' height='1'/><rect x='12' y='4' width='2' height='1'/>"
+    + "</g></svg>")
 
   // --- state ------------------------------------------------------------
   property var tasks: []
@@ -484,11 +498,41 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.dueCount > 0 ? "󰊓 " + root.dueCount : "󰊓"
-    fixedWidth: root.bar && root.bar.vertical ? -1 : Style.space(27)
+    text: ""
+    keepSpace: true
+    hasVisualContent: true
+    fixedWidth: root.bar && root.bar.vertical ? -1 : Style.space(root.dueCount > 0 ? 44 : 30)
     fixedHeight: root.bar && root.bar.vertical ? Style.space(26) : -1
-    tooltipText: "Tuxedo todo"
+    tooltipText: root.dueCount > 0 ? "Tuxedo todo (" + root.dueCount + " due)" : "Tuxedo todo"
     onPressed: function(b) { root.triggerPress(b) }
+
+    Row {
+      x: Math.round((button.width - width) / 2)
+      y: Math.round((button.height - height) / 2)
+      spacing: root.dueCount > 0 ? Style.space(5) : 0
+      scale: button.pressScale
+
+      Image {
+        id: barLogo
+        anchors.verticalCenter: parent.verticalCenter
+        source: root.logoSvgData
+        width: 28
+        height: 10
+        sourceSize: Qt.size(28, 10)
+        fillMode: Image.PreserveAspectFit
+        smooth: false
+        mipmap: false
+      }
+
+      Text {
+        visible: root.dueCount > 0
+        text: root.dueCount > 0 ? root.dueCount.toString() : ""
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
   }
 
   KeyboardPanel {
@@ -555,7 +599,7 @@ Panel {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            title: root.settingsMode ? "Tuxedo Settings" : "Tuxedo Tasks"
+            title: (root.settingsMode ? "Tuxedo Settings" : "Tuxedo Tasks") + " v" + root.pluginVersion
             meta: root.settingsMode ? "" : (root.dueCount > 0 ? root.dueCount + " due · " + root.overdueCount + " overdue" : "nothing due")
             foreground: root.fg
             fontFamily: root.fontFamily
@@ -946,21 +990,26 @@ Panel {
     }
   }
 
-  // Hero icon for the native PanelHero headers (display-sized, like the
-  // built-in panels' marks).
+  // Hero icon for the native PanelHero headers.
   Component {
     id: heroIconComponent
 
     Item {
-      width: Style.font.display
-      height: Style.font.display
+      implicitWidth: logo.width
+      implicitHeight: logo.height
+      width: implicitWidth
+      height: implicitHeight
 
-      Text {
+      Image {
+        id: logo
         anchors.centerIn: parent
-        text: "󰊓"
-        color: root.fg
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.display
+        source: root.logoSvgData
+        width: 28
+        height: 10
+        sourceSize: Qt.size(28, 10)
+        fillMode: Image.PreserveAspectFit
+        smooth: false
+        mipmap: false
       }
     }
   }
@@ -1073,7 +1122,7 @@ Panel {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                title: "Tuxedo Tasks"
+                title: "Tuxedo Tasks v" + root.pluginVersion
                 meta: root.dueCount > 0 ? root.dueCount + " due · " + root.overdueCount + " overdue" : "nothing due"
                 foreground: root.fg
                 fontFamily: root.fontFamily

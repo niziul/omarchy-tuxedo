@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -357,8 +358,15 @@ class FileResolutionTests(EnvIsolation, unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(len(calls), 2)  # do + archive
         for env in calls:
-            self.assertEqual(env["TODO_FILE"], str(todo))
-            self.assertEqual(env["DONE_FILE"], str(done))
+            # tuxedo is pointed at a private snapshot seeded from the resolved
+            # paths, so its numbering can't drift from the bytes we indexed.
+            self.assertIn("tuxedo-complete-", env["TODO_FILE"])
+            self.assertTrue(env["TODO_FILE"].endswith("/todo.txt"))
+            self.assertTrue(env["DONE_FILE"].endswith("/done.txt"))
+            self.assertEqual(env["TODO_DIR"], os.path.dirname(env["TODO_FILE"]))
+            self.assertEqual(os.path.dirname(env["DONE_FILE"]), env["TODO_DIR"])
+        # The fake made no change, so the live list is rewritten identically.
+        self.assertEqual(todo.read_text(encoding="utf-8"), line + "\n")
 
 
 class RestoreTests(EnvIsolation, unittest.TestCase):
@@ -523,7 +531,8 @@ class CompleteIndexTests(EnvIsolation, unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["line"], 3)   # physical line
         self.assertEqual(out["task"], 2)   # tuxedo parsed index
-        self.assertEqual(calls[0], ["tuxedo", "do", "2"])
+        self.assertEqual(calls[0], ["tuxedo", "--json", "do", "2"])
+        self.assertEqual(calls[1], ["tuxedo", "archive"])
 
 
 class AtomicWriteTests(unittest.TestCase):
@@ -548,15 +557,21 @@ class AtomicWriteTests(unittest.TestCase):
         self.assertEqual(ctx.exception.errno, errno.EAGAIN)
         self.assertEqual(p.read_bytes(), b"changed elsewhere")
 
-    def test_remove_suffix_only_when_tail(self):
+    def test_remove_suffix_removes_only_our_bytes(self):
         p = self.dir / "f.txt"
-        p.write_bytes(b"base\nours\nother\n")
-        self.assertFalse(todo_due.remove_appended_suffix(p, b"ours\n"))
-        self.assertEqual(p.read_bytes(), b"base\nours\nother\n")
-
+        # Our suffix is still the tail -> removed, rest kept.
         p.write_bytes(b"base\nours\n")
         self.assertTrue(todo_due.remove_appended_suffix(p, b"ours\n"))
         self.assertEqual(p.read_bytes(), b"base\n")
+
+        # A concurrent append landed after us: remove our line, keep theirs.
+        p.write_bytes(b"base\nours\nother\n")
+        self.assertTrue(todo_due.remove_appended_suffix(p, b"ours\n"))
+        self.assertEqual(p.read_bytes(), b"base\nother\n")
+
+        # Not present at all -> no-op.
+        self.assertFalse(todo_due.remove_appended_suffix(p, b"ours\n"))
+        self.assertEqual(p.read_bytes(), b"base\nother\n")
 
 
 class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
@@ -583,10 +598,14 @@ class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
         return capture_json(todo_due.cmd_restore, A())
 
     def test_failed_archive_write_rolls_back_todo(self):
-        def boom(path, data, expected=None):
-            raise OSError(errno.EIO, "injected failure")
-
         orig = todo_due.write_regular_file_atomic
+
+        def boom(path, data, expected=None):
+            # Fail only the archive rewrite; the todo rollback must still work.
+            if Path(path) == self.done:
+                raise OSError(errno.EIO, "injected failure")
+            return orig(path, data, expected)
+
         todo_due.write_regular_file_atomic = boom
         try:
             out = self._restore()
@@ -600,7 +619,9 @@ class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
             self.done.read_text(encoding="utf-8"), self.line + "\n"
         )
 
-    def test_concurrent_archive_edit_is_preserved(self):
+    def test_append_landing_before_reread_is_preserved(self):
+        # A concurrent append that lands before the pre-write re-read is
+        # folded into the rewrite, so the restore still succeeds and keeps it.
         extra = "x 2026-12-05 concurrent +other\n"
         orig_append = todo_due.append_regular_file
 
@@ -616,12 +637,37 @@ class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
         finally:
             todo_due.append_regular_file = orig_append
 
+        self.assertTrue(out["ok"], out)
+        self.assertIn("restore me +home", self.todo.read_text(encoding="utf-8"))
+        content = self.done.read_text(encoding="utf-8")
+        self.assertNotIn(self.line + "\n", content)   # target removed
+        self.assertIn("concurrent +other", content)   # concurrent edit kept
+
+    def test_change_after_reread_aborts_and_rolls_back(self):
+        # A write that slips in after the re-read makes the compare-and-swap
+        # fail; the todo append is rolled back and the archive edit is kept.
+        extra = "x 2026-12-05 late +other\n"
+        orig = todo_due.write_regular_file_atomic
+
+        def write_then_edit(path, data, expected=None):
+            if Path(path) == self.done and expected is not None:
+                with open(self.done, "a", encoding="utf-8") as fh:
+                    fh.write(extra)
+            return orig(path, data, expected)
+
+        todo_due.write_regular_file_atomic = write_then_edit
+        try:
+            out = self._restore()
+        finally:
+            todo_due.write_regular_file_atomic = orig
+
         self.assertFalse(out["ok"])
         self.assertTrue(out["rolledBack"])
+        self.assertEqual(out["error"], "done.txt changed on disk; restore cancelled")
         self.assertEqual(self.todo.read_text(encoding="utf-8"), "")
         content = self.done.read_text(encoding="utf-8")
-        self.assertIn(self.line, content)          # original row untouched
-        self.assertIn("concurrent", content)       # concurrent edit kept
+        self.assertIn(self.line, content)             # target not lost
+        self.assertIn("late +other", content)         # concurrent edit kept
 
     def test_restore_last_line_without_trailing_newline(self):
         self.done.write_text(self.line, encoding="utf-8")
@@ -641,6 +687,56 @@ class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
             self.todo.read_text(encoding="utf-8"),
             "existing task\nrestore me +home\n",
         )
+
+    def test_cas_conflict_retries_and_preserves_concurrent_append(self):
+        # A concurrent append that lands between the re-read and the CAS rename
+        # makes the first replace fail with EAGAIN; restore must retry (not abort)
+        # so the target is removed while the concurrent line is preserved.
+        extra = "x 2026-12-05 late +other\n"
+        orig = todo_due.write_regular_file_atomic
+        calls = {"n": 0}
+
+        def flaky(path, data, expected=None):
+            if Path(path) == self.done and expected is not None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    with open(self.done, "a", encoding="utf-8") as fh:
+                        fh.write(extra)
+            return orig(path, data, expected)
+
+        todo_due.write_regular_file_atomic = flaky
+        try:
+            out = self._restore()
+        finally:
+            todo_due.write_regular_file_atomic = orig
+
+        self.assertTrue(out["ok"], out)
+        self.assertGreaterEqual(calls["n"], 2)
+        self.assertIn("restore me +home", self.todo.read_text(encoding="utf-8"))
+        content = self.done.read_text(encoding="utf-8")
+        self.assertNotIn(self.line + "\n", content)
+        self.assertIn("late +other", content)
+
+    def test_target_gone_on_reread_keeps_restored_todo(self):
+        # If the target disappeared between the initial read and the pre-write
+        # re-read, but our todo append already happened, keep the restored task
+        # (losing it would be worse than a harmless duplicate).
+        orig_append = todo_due.append_regular_file
+
+        def append_then_remove(path, text):
+            written = orig_append(path, text)
+            if Path(path) == self.todo:
+                self.done.write_text("x 2026-12-05 unrelated +x\n", encoding="utf-8")
+            return written
+
+        todo_due.append_regular_file = append_then_remove
+        try:
+            out = self._restore()
+        finally:
+            todo_due.append_regular_file = orig_append
+
+        self.assertTrue(out["ok"], out)
+        self.assertIn("restore me +home", self.todo.read_text(encoding="utf-8"))
 
 
 class AppendLineTests(unittest.TestCase):
@@ -664,6 +760,174 @@ class AppendLineTests(unittest.TestCase):
         p = self.dir / "t.txt"
         self.assertEqual(todo_due.append_regular_file(p, "a\n"), b"a\n")
         self.assertEqual(p.read_bytes(), b"a\n")
+
+
+class ArchiveDeltaTests(unittest.TestCase):
+    def test_prefix_append(self):
+        self.assertEqual(todo_due._archive_delta(b"a\n", b"a\nb\n"), b"b\n")
+
+    def test_missing_trailing_newline(self):
+        self.assertEqual(todo_due._archive_delta(b"a", b"a\nb\n"), b"b\n")
+
+    def test_empty_archive(self):
+        self.assertEqual(todo_due._archive_delta(b"", b"b\n"), b"b\n")
+
+    def test_no_change(self):
+        self.assertEqual(todo_due._archive_delta(b"a\n", b"a\n"), b"")
+
+    def test_unexpected_layout_is_rejected(self):
+        with self.assertRaises(ValueError):
+            todo_due._archive_delta(b"a\n", b"z\n")
+
+
+class CompletedRowParsingTests(unittest.TestCase):
+    def test_parses_raw_rows(self):
+        payload = json.dumps({
+            "ok": True, "action": "done",
+            "tasks": [{"n": 1, "raw": "x 2026-01-01 a"},
+                      {"n": 2, "raw": "x 2026-01-01 b"}],
+        }).encode()
+        self.assertEqual(
+            todo_due._completed_task_rows(payload),
+            ["x 2026-01-01 a", "x 2026-01-01 b"],
+        )
+
+    def test_empty_output_is_unknown(self):
+        self.assertIsNone(todo_due._completed_task_rows(b""))
+
+    def test_non_json_is_unknown(self):
+        self.assertIsNone(todo_due._completed_task_rows(b"not json"))
+
+    def test_missing_tasks_is_unknown(self):
+        self.assertIsNone(todo_due._completed_task_rows(b'{"ok":true}'))
+
+    def test_bad_task_entry_is_unknown(self):
+        self.assertIsNone(
+            todo_due._completed_task_rows(b'{"tasks":[{"n":1}]}'))
+
+    def test_line_present_is_exact(self):
+        self.assertTrue(todo_due._line_present("a\nb\n", "b"))
+        self.assertFalse(todo_due._line_present("a\nbb\n", "b"))
+        self.assertFalse(todo_due._line_present("", "b"))
+
+
+class CompleteTransactionTests(EnvIsolation, unittest.TestCase):
+    """Completion runs on a snapshot and only applies if the list is unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self._isolate_env()
+        os.environ["TODO_DIR"] = str(self.dir)
+        self.today = __import__("datetime").date.today().isoformat()
+        self.target = f"target B due:{self.today}"
+        self.todo = self.dir / "todo.txt"
+        self.todo.write_text(
+            f"task A due:{self.today}\n\n{self.target}\n", encoding="utf-8"
+        )
+        os.environ["TODO_FILE"] = str(self.todo)
+        os.environ["DONE_FILE"] = str(self.dir / "done.txt")
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def _complete(self, fake):
+        orig = todo_due.run_capped
+        todo_due.run_capped = fake
+        try:
+            class A:
+                hash = hashlib.sha256(self.target.encode("utf-8")).hexdigest()[:16]
+            return capture_json(todo_due.cmd_complete, A())
+        finally:
+            todo_due.run_capped = orig
+
+    def test_aborts_without_touching_anything_if_list_changed(self):
+        external = "edited externally\n"
+
+        def fake(argv, **kw):
+            if "do" in argv:
+                # An external writer shifts the live list mid-operation.
+                self.todo.write_text(external, encoding="utf-8")
+            return (0, b"", False)
+
+        out = self._complete(fake)
+        self.assertFalse(out["ok"], out)
+        self.assertEqual(out["error"], "todo.txt changed on disk; nothing completed")
+        self.assertEqual(self.todo.read_text(encoding="utf-8"), external)
+        self.assertFalse((self.dir / "done.txt").exists())
+
+    def test_applies_identical_snapshot_when_unchanged(self):
+        def fake(argv, **kw):
+            return (0, b"", False)
+
+        out = self._complete(fake)
+        self.assertTrue(out["ok"], out)
+        # Fake changed nothing, so the live list is the same bytes.
+        self.assertEqual(
+            self.todo.read_text(encoding="utf-8"),
+            f"task A due:{self.today}\n\n{self.target}\n",
+        )
+
+    def test_aborts_when_completed_row_disappears(self):
+        # tuxedo claims it completed a row, but neither done.txt nor the
+        # resulting list contains it: that would be data loss, so abort.
+        completed = f"x {self.today} {self.today} target B due:{self.today}"
+        payload = json.dumps({
+            "ok": True, "action": "done",
+            "tasks": [{"n": 2, "raw": completed}],
+        }).encode()
+
+        def fake(argv, **kw):
+            return (0, payload, False)
+
+        original = self.todo.read_text(encoding="utf-8")
+        out = self._complete(fake)
+        self.assertFalse(out["ok"], out)
+        self.assertEqual(out["error"], "completion did not persist; nothing changed")
+        self.assertEqual(self.todo.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.dir / "done.txt").exists())
+
+    def test_accepts_completed_row_written_into_snapshot(self):
+        completed = f"x {self.today} {self.today} target B due:{self.today}"
+        payload = json.dumps({
+            "ok": True, "action": "done",
+            "tasks": [{"n": 2, "raw": completed}],
+        }).encode()
+
+        def fake(argv, **kw):
+            if "do" in argv:
+                Path(kw["env"]["TODO_FILE"]).write_text(
+                    f"task A due:{self.today}\n\n{completed}\n", encoding="utf-8")
+            return (0, payload, False)
+
+        out = self._complete(fake)
+        self.assertTrue(out["ok"], out)
+        self.assertIn(completed, self.todo.read_text(encoding="utf-8"))
+
+    def test_archive_timeout_does_not_duplicate_row(self):
+        # If archive wrote done.txt but was killed before truncating todo.txt,
+        # trusting its delta would duplicate the row. Keeping it in todo.txt is
+        # the safe state: the completion is still recorded exactly once.
+        completed = f"x {self.today} {self.today} target B due:{self.today}"
+        payload = json.dumps({
+            "ok": True, "action": "done",
+            "tasks": [{"n": 2, "raw": completed}],
+        }).encode()
+
+        def fake(argv, **kw):
+            if "do" in argv:
+                Path(kw["env"]["TODO_FILE"]).write_text(
+                    f"task A due:{self.today}\n\n{completed}\n", encoding="utf-8")
+                return (0, payload, False)
+            raise subprocess.TimeoutExpired(argv, 1)
+
+        out = self._complete(fake)
+        self.assertTrue(out["ok"], out)
+        self.assertFalse(out["archived"])
+        text = self.todo.read_text(encoding="utf-8")
+        self.assertEqual(text.count(completed), 1)
+        self.assertFalse((self.dir / "done.txt").exists())
 
 
 if __name__ == "__main__":
