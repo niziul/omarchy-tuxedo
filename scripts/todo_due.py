@@ -785,7 +785,7 @@ def cmd_complete(args: argparse.Namespace) -> None:
             moved = b""
             if new_done != done_bytes:
                 try:
-                    moved = archive_delta(done_bytes, new_done)
+                    moved = _archive_delta(done_bytes, new_done)
                 except ValueError:
                     emit_json({"ok": False, "error": "tuxedo produced unexpected done.txt layout"})
                     return
@@ -810,7 +810,7 @@ def cmd_complete(args: argparse.Namespace) -> None:
             appended = b""
             if moved:
                 try:
-                    appended = append_regular_file(df, moved)
+                    appended = append_regular_file_data(df, moved)
                 except OSError:
                     emit_json({"ok": False, "error": "done.txt not writable"})
                     return

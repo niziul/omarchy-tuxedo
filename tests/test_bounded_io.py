@@ -582,6 +582,47 @@ class AtomicWriteTests(unittest.TestCase):
 
 
 class CompleteRollbackSafetyTests(EnvIsolation, unittest.TestCase):
+    def test_complete_with_nonempty_archive_delta_appends_bytes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        todo = d / "todo.txt"
+        done = d / "done.txt"
+        today = __import__("datetime").date.today().isoformat()
+        target = f"buy milk due:{today} +home"
+        todo.write_text(target + "\n", encoding="utf-8")
+        done.write_text("x 2026-12-01 old done\n", encoding="utf-8")
+        old_env = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old_env)))
+        os.environ["TODO_DIR"] = str(d)
+        os.environ["TODO_FILE"] = str(todo)
+        os.environ["DONE_FILE"] = str(done)
+
+        orig = todo_due.run_capped
+        def fake(argv, **kw):
+            if "do" in argv:
+                Path(kw["env"]["TODO_FILE"]).write_text("", encoding="utf-8")
+                completed = f"x {today} {today} {target}"
+                return (0, json.dumps({"ok": True, "action": "done", "tasks": [{"n": 1, "raw": completed}]}).encode(), False)
+            if "archive" in argv:
+                Path(kw["env"]["DONE_FILE"]).write_text(
+                    f"x 2026-12-01 old done\nx {today} {today} {target}\n", encoding="utf-8")
+                Path(kw["env"]["TODO_FILE"]).write_text("", encoding="utf-8")
+                return (0, b"", False)
+            return (0, b"", False)
+        todo_due.run_capped = fake
+        self.addCleanup(lambda: setattr(todo_due, 'run_capped', orig))
+
+        class A:
+            hash = hashlib.sha256(target.encode("utf-8")).hexdigest()[:16]
+        out = capture_json(todo_due.cmd_complete, A())
+        self.assertTrue(out.get("ok"), out)
+        self.assertTrue(out.get("archived"), out)
+        self.assertEqual(todo.read_text(encoding="utf-8"), "")
+        done_text = done.read_text(encoding="utf-8")
+        self.assertIn("old done", done_text)
+        self.assertIn(target, done_text)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
