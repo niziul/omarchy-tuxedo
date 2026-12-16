@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import errno
+import contextlib
 import hashlib
 import json
 import os
@@ -557,21 +558,61 @@ class AtomicWriteTests(unittest.TestCase):
         self.assertEqual(ctx.exception.errno, errno.EAGAIN)
         self.assertEqual(p.read_bytes(), b"changed elsewhere")
 
-    def test_remove_suffix_removes_only_our_bytes(self):
+    def test_remove_suffix_only_removes_exact_tail(self):
         p = self.dir / "f.txt"
         # Our suffix is still the tail -> removed, rest kept.
         p.write_bytes(b"base\nours\n")
         self.assertTrue(todo_due.remove_appended_suffix(p, b"ours\n"))
         self.assertEqual(p.read_bytes(), b"base\n")
 
-        # A concurrent append landed after us: remove our line, keep theirs.
+        # A concurrent append landed after us: do NOT guess by content.
         p.write_bytes(b"base\nours\nother\n")
-        self.assertTrue(todo_due.remove_appended_suffix(p, b"ours\n"))
-        self.assertEqual(p.read_bytes(), b"base\nother\n")
+        self.assertFalse(todo_due.remove_appended_suffix(p, b"ours\n"))
+        self.assertEqual(p.read_bytes(), b"base\nours\nother\n")
+
+        # Same bytes exist earlier: never delete the wrong occurrence.
+        p.write_bytes(b"ours\nother\n")
+        self.assertFalse(todo_due.remove_appended_suffix(p, b"ours\n"))
+        self.assertEqual(p.read_bytes(), b"ours\nother\n")
 
         # Not present at all -> no-op.
+        p.write_bytes(b"base\nother\n")
         self.assertFalse(todo_due.remove_appended_suffix(p, b"ours\n"))
         self.assertEqual(p.read_bytes(), b"base\nother\n")
+
+
+class CompleteRollbackSafetyTests(EnvIsolation, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.todo = self.dir / "todo.txt"
+        self.done = self.dir / "done.txt"
+        self._isolate_env()
+        os.environ["TODO_DIR"] = str(self.dir)
+        self.todo.write_text("task one +a\n", encoding="utf-8")
+        self.done.write_text("", encoding="utf-8")
+
+    def tearDown(self):
+        self._restore_env()
+        self.tmp.cleanup()
+
+    def test_lock_unavailable_aborts_before_mutation(self):
+        orig = todo_due.exclusive_locks
+
+        @contextlib.contextmanager
+        def locked(*a, **k):
+            raise todo_due.LockUnavailableError(errno.EAGAIN, "locked")
+            yield
+
+        todo_due.exclusive_locks = locked
+        try:
+            out = capture_json(todo_due.cmd_complete, type("A", (), {"hash": hashlib.sha256(b"task one +a").hexdigest()[:16]})())
+        finally:
+            todo_due.exclusive_locks = orig
+        self.assertFalse(out["ok"])
+        self.assertIn("could not lock", out["error"])
+        self.assertEqual(self.todo.read_text(encoding="utf-8"), "task one +a\n")
+        self.assertEqual(self.done.read_text(encoding="utf-8"), "")
 
 
 class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
@@ -645,7 +686,9 @@ class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
 
     def test_change_after_reread_aborts_and_rolls_back(self):
         # A write that slips in after the re-read makes the compare-and-swap
-        # fail; the todo append is rolled back and the archive edit is kept.
+        # fail; rollback is attempted but only when our append is still the
+        # exact tail (safe). Here no concurrent todo append happened, so the
+        # restore append is rolled back and the archive edit is kept.
         extra = "x 2026-12-05 late +other\n"
         orig = todo_due.write_regular_file_atomic
 
@@ -668,6 +711,33 @@ class RestoreAtomicityTests(EnvIsolation, unittest.TestCase):
         content = self.done.read_text(encoding="utf-8")
         self.assertIn(self.line, content)             # target not lost
         self.assertIn("late +other", content)         # concurrent edit kept
+
+    def test_restore_conflict_after_todo_append_reports_no_rollback(self):
+        # If the todo append is no longer the exact tail when restore aborts,
+        # do not delete by content match; keep data and report the conflict.
+        orig = todo_due.write_regular_file_atomic
+
+        def fail_archive(path, data, expected=None):
+            if Path(path) == self.done and expected is not None:
+                # make the todo append non-tail, then force the archive CAS to fail
+                with open(self.todo, "a", encoding="utf-8") as fh:
+                    fh.write("concurrent +later\n")
+                with open(self.done, "a", encoding="utf-8") as fh:
+                    fh.write("x 2026-12-06 someone else\n")
+            return orig(path, data, expected)
+
+        todo_due.write_regular_file_atomic = fail_archive
+        try:
+            out = self._restore()
+        finally:
+            todo_due.write_regular_file_atomic = orig
+
+        self.assertFalse(out["ok"])
+        self.assertFalse(out["rolledBack"])
+        self.assertIn("verify for duplicates/conflict", out["error"])
+        todo = self.todo.read_text(encoding="utf-8")
+        self.assertIn("restore me +home", todo)
+        self.assertIn("concurrent +later", todo)
 
     def test_restore_last_line_without_trailing_newline(self):
         self.done.write_text(self.line, encoding="utf-8")

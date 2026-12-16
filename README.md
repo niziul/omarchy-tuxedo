@@ -13,7 +13,8 @@ Reads tasks from `$TODO_DIR/todo.txt` ([tuxedo](https://github.com/webstonehq/tu
 - Optional daily digest notification at a configurable hour
 - Recently completed tasks section (from `done.txt`)
 - Project filtering (`+tags`)
-- Keyboard-first navigation (jk/↑↓, enter to complete/restore, s for settings)
+- Keyboard-first navigation (jk/↑↓, enter action, s for settings)
+- Read-only by default: completing/restoring task files is opt-in
 - Middle-click opens a free-floating quickshell window
 - Global keybinding to toggle the task list from anywhere (`SUPER + SHIFT + T`)
 

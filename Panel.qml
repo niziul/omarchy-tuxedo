@@ -179,12 +179,19 @@ Panel {
     return home ? home + "/Documents/todo" : ""
   }
 
+  readonly property bool mutationsEnabled: setting("allowTaskMutations", false) === true
+
+  function mutationsDisabledNotice() {
+    sendNotification("Tuxedo", "Read-only mode: enable task mutations in settings to complete/restore.")
+  }
+
   function completeTask(key) {
-    // The script re-reads todo.txt and resolves the content hash to the
-    // task's current line, so edits between scan and press cannot `do` the
-    // wrong task. do/archive shift lines either way — rescan after.
+    // Opt-in only: mutating todo/done files is unsafe with concurrent external
+    // editors/CLIs (no shared write protocol). The script fails closed on
+    // conflicts/lock loss; rescan after either way.
     var h = String(key || "")
     if (!h) return
+    if (!mutationsEnabled) { mutationsDisabledNotice(); return }
     doProc.command = [
       "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
       "complete", "--hash", h
@@ -197,15 +204,15 @@ Panel {
     var res = null
     try { res = JSON.parse(String(raw || "{}")) } catch (e) { res = null }
     if (!res || res.ok !== true)
-      sendNotification("Tuxedo", "Task changed before completing — list refreshed")
+      sendNotification("Tuxedo", (res && res.error) ? String(res.error) : "Task could not be completed — list refreshed")
   }
 
   function restoreTask(key) {
-    // Mirror of completeTask: the script re-reads done.txt and resolves the
-    // content hash to the line's CURRENT position, then moves it back to
-    // todo.txt. Rescan after either way.
+    // Opt-in only: mirror of completeTask. The script re-reads done.txt and
+    // only rewrites when the target/lock can be proven safe.
     var h = String(key || "")
     if (!h) return
+    if (!mutationsEnabled) { mutationsDisabledNotice(); return }
     restoreProc.command = [
       "python3", pathFromUrl(Qt.resolvedUrl("scripts/todo_due.py")),
       "restore", "--hash", h
@@ -218,7 +225,7 @@ Panel {
     var res = null
     try { res = JSON.parse(String(raw || "{}")) } catch (e) { res = null }
     if (!res || res.ok !== true)
-      sendNotification("Tuxedo", "Task changed before restoring — list refreshed")
+      sendNotification("Tuxedo", (res && res.error) ? String(res.error) : "Task could not be restored — list refreshed")
   }
 
   function launchTuxedo(asFloat) {
@@ -255,11 +262,15 @@ Panel {
     var i = which === "win" ? root.winCursor : root.panelCursor
     if (i < 0 || i >= root.navTotal) return
     if (i < root.sortedTasks.length) {
+      if (!mutationsEnabled) { launchTuxedo(true); return }
       root.completeTask(root.sortedTasks[i].key)
       return
     }
     var done = root.doneTasks[i - root.sortedTasks.length]
-    if (done) root.restoreTask(done.key)
+    if (done) {
+      if (!mutationsEnabled) { launchTuxedo(true); return }
+      root.restoreTask(done.key)
+    }
   }
 
   function ensureVisible(which) {
@@ -718,6 +729,16 @@ Panel {
               horizontalAlignment: Text.AlignHCenter
             }
 
+            Text {
+              visible: !root.mutationsEnabled && (root.sortedTasks.length > 0 || root.doneTasks.length > 0)
+              Layout.fillWidth: true
+              text: "Read-only: task file edits are disabled. Open in tuxedo, or enable task mutations in settings (edits todo.txt/done.txt; not safe during concurrent external edits)."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
             Repeater {
               id: panelRepeater
               model: root.sortedTasks
@@ -730,6 +751,7 @@ Panel {
                 fontFamily: root.fontFamily
                 overdueColor: root.overdueColor
                 todayColor: root.todayColor
+                mutationsEnabled: root.mutationsEnabled
                 onDoneRequested: root.completeTask(modelData.key)
                 Layout.leftMargin: Style.space(4)
                 Layout.rightMargin: Style.space(4)
@@ -764,6 +786,7 @@ Panel {
                 fg: root.fg
                 dim: root.dim
                 fontFamily: root.fontFamily
+                mutationsEnabled: root.mutationsEnabled
                 onRestoreRequested: root.restoreTask(modelData.key)
                 Layout.leftMargin: Style.space(4)
                 Layout.rightMargin: Style.space(4)
@@ -817,6 +840,28 @@ Panel {
                   accent: Commons.Color.accent
                   fontFamily: root.fontFamily
                   onClicked: root.setDraftValue("digestEnabled", !checked)
+                }
+
+                Toggle {
+                  Layout.fillWidth: true
+                  id: mutationsToggle
+                  label: "Allow completing/restoring tasks"
+                  description: checked ? "Enabled: Complete/Restore edits todo.txt and done.txt" : "Read-only (recommended): plugin never edits todo.txt/done.txt"
+                  checked: root.draftValue("allowTaskMutations", false) === true
+                  foreground: root.fg
+                  accent: Commons.Color.accent
+                  fontFamily: root.fontFamily
+                  onClicked: root.setDraftValue("allowTaskMutations", !checked)
+                }
+
+                Text {
+                  visible: mutationsToggle.checked
+                  Layout.fillWidth: true
+                  text: "Warning: edits todo.txt and done.txt directly. Not safe during simultaneous edits by tuxedo, other CLIs, or a text editor (this plugin can only coordinate with its own actions). If a conflict is detected the action aborts; if a safe rollback can’t be proven, files are left as-is and you may need to resolve a duplicate/conflict manually."
+                  color: root.overdueColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
                 }
 
                 NumberField {
@@ -1201,6 +1246,16 @@ Panel {
                 horizontalAlignment: Text.AlignHCenter
               }
 
+              Text {
+                visible: !root.mutationsEnabled && (root.sortedTasks.length > 0 || root.doneTasks.length > 0)
+                Layout.fillWidth: true
+                text: "Read-only: task file edits are disabled. Open in tuxedo, or enable task mutations in settings (edits todo.txt/done.txt; not safe during concurrent external edits)."
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
               Repeater {
                 id: winRepeater
                 model: root.sortedTasks
@@ -1213,9 +1268,11 @@ Panel {
                   fontFamily: root.fontFamily
                   overdueColor: root.overdueColor
                   todayColor: root.todayColor
+                  mutationsEnabled: root.mutationsEnabled
                   onDoneRequested: root.completeTask(modelData.key)
                 }
               }
+
 
               ColumnLayout {
                 id: winDoneSection
@@ -1242,6 +1299,7 @@ Panel {
                     fg: root.fg
                     dim: root.dim
                     fontFamily: root.fontFamily
+                    mutationsEnabled: root.mutationsEnabled
                     onRestoreRequested: root.restoreTask(modelData.key)
                     Layout.leftMargin: Style.space(4)
                     Layout.rightMargin: Style.space(4)

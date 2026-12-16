@@ -35,7 +35,8 @@
       "filterProjects": "",
       "showDoneTasks": false,
       "doneTaskLimit": 10,
-      "showHelp": false
+      "showHelp": false,
+      "allowTaskMutations": false
     },
     "schema": [
       {
@@ -99,6 +100,12 @@
         "key": "showHelp",
         "type": "boolean",
         "label": "Show keyboard shortcut help",
+        "defaultValue": false
+      },
+      {
+        "key": "allowTaskMutations",
+        "type": "boolean",
+        "label": "Allow completing/restoring tasks (edits todo.txt/done.txt)",
         "defaultValue": false
       }
     ]

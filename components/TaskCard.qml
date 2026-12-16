@@ -45,6 +45,7 @@ BorderSurface {
   property color overdueColor: "#f87171"
   property color todayColor: "#4ade80"
   property bool hovered: false
+  property bool mutationsEnabled: false
 
   Layout.fillWidth: true
   color: selected ? Qt.rgba(fg.r, fg.g, fg.b, 0.085) : Qt.rgba(fg.r, fg.g, fg.b, 0.055)
@@ -161,8 +162,10 @@ BorderSurface {
         visible: card.hovered || card.selected
         anchors.right: parent.right
         anchors.top: parent.top
-        text: "\u2713"
-        tooltipText: "Mark done (completes + archives)"
+        text: card.mutationsEnabled ? "\u2713" : "\u2197"
+        tooltipText: card.mutationsEnabled
+          ? "Mark done (edits todo.txt/done.txt; fails closed on conflicts)"
+          : "Open in tuxedo (task file edits disabled)"
         foreground: card.fg
         fontFamily: card.fontFamily
         fontSize: Style.font.body

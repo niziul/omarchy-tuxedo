@@ -19,6 +19,7 @@ Rectangle {
   property color dim: Qt.alpha(Commons.Color.foreground, 0.62)
   property string fontFamily: Style.font.family
   property bool hovered: false
+  property bool mutationsEnabled: false
 
   Layout.fillWidth: true
   radius: Style.cornerRadius
@@ -71,8 +72,10 @@ Rectangle {
     anchors.verticalCenter: parent.verticalCenter
     anchors.rightMargin: Style.space(8)
     visible: doneRow.hovered || doneRow.selected
-    text: "\u21A9"
-    tooltipText: "Move back to todo.txt"
+    text: doneRow.mutationsEnabled ? "\u21A9" : "\u2197"
+    tooltipText: doneRow.mutationsEnabled
+      ? "Move back to todo.txt (edits files; fails closed on conflicts)"
+      : "Open in tuxedo (task file edits disabled)"
     foreground: doneRow.fg
     fontFamily: doneRow.fontFamily
     fontSize: Style.font.caption
